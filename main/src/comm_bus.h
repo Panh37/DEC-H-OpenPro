@@ -242,9 +242,9 @@ inline volatile uint8_t  diag_cal_reason = 0;
 inline volatile uint8_t  diag_mbit = 0;
 inline volatile uint8_t  diag_clk = 0;
 inline volatile bool     diag_touch_ok = false;
-inline volatile uint8_t  diag_cal_err = 0;          // 标定读取失败次数
-inline volatile uint8_t  diag_trim_err = 0;         // TRIM 配置失败次数
-inline volatile uint8_t  diag_read_err = 0;         // 传感器采集错误次数
+inline volatile uint32_t diag_cal_err = 0;          // 标定读取失败次数（累计，v6.5 改为 uint32 不回绕）
+inline volatile uint32_t diag_trim_err = 0;         // TRIM 配置失败次数（累计）
+inline volatile uint32_t diag_read_err = 0;         // 传感器采集错误次数（累计）
 inline volatile uint32_t diag_calc_us = 0;          // 最近一次温度计算耗时
 inline volatile uint8_t  diag_status = 0;           // 最近传感器状态寄存器
 inline volatile uint16_t diag_Ta = 0;               // 环境温度 0.1K
@@ -252,6 +252,7 @@ inline volatile uint16_t diag_ptat = 0;
 inline volatile uint16_t diag_vdd = 0;
 inline volatile uint16_t diag_clipped = 0;
 inline volatile bool     diag_frame_valid = false;
+inline volatile bool     diag_sensor_degraded = false; // v6.5: 预热超时仍未获得有效帧（降级运行）
 inline volatile uint32_t diag_dt_ms = 0;
 inline volatile uint32_t diag_fps_x10 = 0;
 inline volatile uint32_t flag_sensor_ok = 0;
@@ -261,7 +262,8 @@ enum {
     PROB_CONNECTING = 0,
     PROB_INITIALIZING,
     PROB_PREPARING,
-    PROB_READY
+    PROB_READY,
+    PROB_DEGRADED
 };
 inline uint8_t prob_status = PROB_CONNECTING;
 

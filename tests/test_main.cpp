@@ -63,6 +63,11 @@ static void reset_all(){
     memset(RAMoutput, 0, sizeof(RAMoutput));
     memset(data_pixel, 0, sizeof(data_pixel));
     memset(eloffset, 0, sizeof(eloffset));
+    memset(eloffset_q8, 0, sizeof(eloffset_q8));
+    eloffset_inited = false;
+    blind_conv_count = 0;
+    diag_blind_alpha = 0;
+    acq_frame_t0 = 0;
     memset(pixc_static, 0, sizeof(pixc_static));
     memset(thgrad, 0, sizeof(thgrad));
     memset(thoffset, 0, sizeof(thoffset));
@@ -78,7 +83,9 @@ static void reset_all(){
     diag_touch_ok = false; diag_cal_err = diag_trim_err = diag_read_err = 0;
     diag_calc_us = 0; diag_status = 0; diag_Ta = diag_ptat = diag_vdd = 0;
     diag_clipped = 0; diag_frame_valid = false; diag_dt_ms = 0; diag_fps_x10 = 0;
+    diag_sensor_degraded = false;
     flag_sensor_ok = 0;
+    g_mctf_enable = true;
     diag_hb_ms = 0; diag_stage = 0; diag_loops = 0; diag_reboots = 0;
     diag_last_stall_stage = 0; diag_last_stall_loops = 0;
 
@@ -1062,9 +1069,11 @@ static void test_35_hotspot_disappear(){
 }
 
 // ============================================================================
-// 测试 36：NUC 不得污染时域历史
+// 测试 36（v6.4 重写）：局部运动约束 NUC
+//   A) 画面远端运动 + 静止弱热点/静态图案：不得学习静止像元（真实弱热点被保护）
+//   B) 整个场景平移运动：NUC 应正常学习固定图案偏置，且不污染 tflt 历史
 // ============================================================================
-static void test_36_nuc_not_pollute_history(){
+static void test_36_nuc_local_motion_protection(){
     reset_all();
     ThermalFrame f;
     memset(&f, 0, sizeof(f));
@@ -1072,32 +1081,49 @@ static void test_36_nuc_not_pollute_history(){
     int32_t base = q8_from_celsius(25.0f);
     static int32_t bias[32][32];
     for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++) bias[y][x] = ((x + y) & 1) ? 300 : -300;
-    // 选取 40 个分散的"运动"像素（轮流 ±0.9°C），使 motionPixels 落在 32..512
-    static int my[40], mx[40];
-    int mp = 0;
-    for (int y = 3; y < 29 && mp < 40; y += 4)
-        for (int x = 3; x < 29 && mp < 40; x += 6) { my[mp] = y; mx[mp] = x; mp++; }
-    for (int fr = 0; fr < 90; fr++) {
+    const int hotY = 24, hotX = 24; // 远离移动区 (rows/cols 1..8)
+    for (int fr = 0; fr < 480; fr++) { // 480*120ms = 57.6s
         for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++) f.q8[y][x] = base + bias[y][x];
-        for (int k = 0; k < mp; k++) f.q8[my[k]][mx[k]] += (fr & 1) ? 2300 : -2300;
+        f.q8[hotY][hotX] += 512; // 真实 0.2°C 静态弱热点
+        for (int y = 1; y <= 8; y++) for (int x = 1; x <= 8; x++) f.q8[y][x] += (fr & 1) ? 2300 : -2300;
         f.ms += 120; f.seq++;
         compute_stats(&f);
         algo_process_frame(&f, ALGO_MODE_AUTO, true);
     }
-    // 选择未受运动像素影响的内部像素 (内部区域避开 my/mx 行列)
-    int py = 5, px = 8;
-    bool nearMotion = false;
-    for (int k = 0; k < mp; k++) if (abs(my[k] - py) <= 1 && abs(mx[k] - px) <= 1) nearMotion = true;
-    CHECK(!nearMotion);
-    int32_t raw = base + bias[py][px];
-    // tflt 必须是纯时域滤波结果（等于静态原始值），不能被 NUC 反复扣减
-    CHECK_INT(g_tflt[py][px], raw);
-    // NUC 偏置已学习到非零
-    CHECK(abs((int)g_nuc[py][px]) > 100);
-    // 应用 NUC 后的视觉场应接近真实均匀温度 base
-    CHECK_NEAR(celsius_from_q8(g_twork[py][px]), 25.0, 0.35);
-    printf("  info: nuc=%d tflt=%.3fC twork=%.3fC\n", (int)g_nuc[py][px],
-           celsius_from_q8(g_tflt[py][px]), celsius_from_q8(g_twork[py][px]));
+    int spread = g_twork[hotY][hotX] - g_twork[hotY][hotX - 2];
+    printf("  info: static weak hotspot after 57.6s: nuc=%d spread=%.3fC twork=%.3fC\n",
+           (int)g_nuc[hotY][hotX], spread / 2560.0, celsius_from_q8(g_twork[hotY][hotX]));
+    CHECK_INT(g_nuc[hotY][hotX], 0);            // 静止热点像元未被学习
+    CHECK(spread > 380);                        // 视觉对比 >= 约 0.15°C（初始 0.2°C，削弱 < 25%）
+    CHECK_INT(g_nuc[26][27], 0);                // 其他静止区域也不学习
+    CHECK_INT(g_tflt[hotY][hotX], base + bias[hotY][hotX] + 512); // tflt 不被 NUC 污染
+
+    // B) 整个场景横向平移的平滑纹理 + 固定图案偏置：NUC 应该学会偏置
+    reset_all();
+    memset(&f, 0, sizeof(f));
+    f.calibrated = 1;
+    for (int fr = 0; fr < 520; fr++) {
+        for (int y = 0; y < 32; y++) {
+            for (int x = 0; x < 32; x++) {
+                int ph = (x + y * 2 + fr) & 7;
+                int32_t tex = (ph < 2) ? 300 : -100; // 零均值平滑纹理，3x3 温差 <= 400 < 1024
+                f.q8[y][x] = base + bias[y][x] + tex;
+            }
+        }
+        f.ms += 120; f.seq++;
+        compute_stats(&f);
+        algo_process_frame(&f, ALGO_MODE_AUTO, true);
+    }
+    int err = 0, learned = 0;
+    for (int y = 4; y < 28; y++) for (int x = 4; x < 28; x++) {
+        err += abs((int)g_nuc[y][x] - bias[y][x]);
+        learned += abs((int)g_nuc[y][x]);
+    }
+    printf("  info: panning scene: mean|nuc-bias|=%.1f mean|nuc|=%.1f nuc(20,20)=%d\n",
+           err / 576.0, learned / 576.0, (int)g_nuc[20][20]);
+    CHECK(learned / 576 > 150);                      // 确实学习到了固定图案
+    CHECK(abs((int)g_nuc[20][20] - bias[20][20]) < 90);
+    CHECK(err / 576 < 100);
 }
 
 // ============================================================================
@@ -1158,7 +1184,7 @@ static void test_38_random_frames_soak(){
         algo_process_frame(&f, (uint8_t)mode, (rnd() & 1) != 0);
         if (!(g_floor <= g_low && g_low <= g_high && g_high <= g_ceil)) { ok = false; printf("  [FAIL] range invariant fr=%d\n", fr); break; }
         for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++) if (g_q12[y][x] > 4095) { ok = false; break; }
-        int rmode = fr % 3;
+        int rmode = fr % 4;
         algo_resample_into(g_q12, rmode, g_ident_pal, out);
         for (int i = 0; i < 240 * 240; i++) if (out[i] >= 180) { ok = false; break; }
         if (!ok) break;
@@ -1284,6 +1310,806 @@ static void test_synthetic_noise(){
 }
 
 // ============================================================================
+// 测试 41：EDGE PRO 方向自适应插值
+// ============================================================================
+static void test_41_edge_pro(){
+    reset_all();
+    for (int i = 0; i < 180; i++) g_ident_pal[i] = (uint16_t)i;
+    // 1) 均匀场：与其它模式一致，不产生人为纹理
+    uint16_t uni[32][32];
+    for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++) uni[y][x] = 1000;
+    algo_resample_into(uni, 3, g_ident_pal, g_out_img);
+    uint16_t expUni = (uint16_t)((1000 * 180) >> 12);
+    bool uniOk = true;
+    for (int i = 0; i < 240 * 240; i++) if (g_out_img[i] != expUni) { uniOk = false; break; }
+    CHECK(uniOk);
+    bool dirZero = true;
+    for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++) if (g_dir[y][x] != 0) dirZero = false;
+    CHECK(dirZero);
+
+    // 2) 垂直阶跃边：EDGE PRO 沿垂直方向插值，过渡带应比 BICUBIC/EDGE+ 更窄
+    uint16_t step[32][32];
+    for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++) step[y][x] = (x < 16) ? 1000 : 3000;
+    algo_build_edge_pro(step);
+    CHECK_INT(g_dir[10][15], 2);              // 阶跃边界处：最小梯度方向为垂直
+    CHECK(g_dirConf[10][15] > 150);
+    CHECK_INT(g_dir[10][5], 0);               // 平坦区域无方向
+    int iLo = (1000 * 180) >> 12, iHi = (3000 * 180) >> 12;
+    auto countMid = [&](int mode)->int {
+        algo_resample_into(step, mode, g_ident_pal, g_out_img);
+        int cnt = 0;
+        int row = 120;
+        for (int x = 0; x < 240; x++) {
+            int v = g_out_img[row * 240 + x];
+            if (v != iLo && v != iHi) cnt++;
+        }
+        return cnt;
+    };
+    int mid1 = countMid(1), mid2 = countMid(2), mid3 = countMid(3);
+    printf("  info: vertical step intermediate px/row: BICUBIC=%d EDGE+=%d EDGE_PRO=%d\n", mid1, mid2, mid3);
+    CHECK(mid3 < mid1);
+    CHECK(mid3 <= mid2);
+    CHECK(mid3 <= 4);   // 置信度混合 <256 时边界允许极窄过渡（3px ≈ 0.4 个源像元）
+    algo_resample_into(step, 3, g_ident_pal, g_out_img);
+    CHECK_INT(g_out_img[120 * 240 + 110], iLo);
+    CHECK_INT(g_out_img[120 * 240 + 130], iHi);
+    // 边界位置正确（过渡应在 x≈120 附近）
+    int firstHi = -1;
+    for (int x = 0; x < 240; x++) if (g_out_img[120 * 240 + x] == iHi) { firstHi = x; break; }
+    CHECK(firstHi >= 119 && firstHi <= 121);
+
+    // 2b) 水平阶跃边（对称路径）：最小梯度方向为水平（dir=1），同样无宽过渡带
+    uint16_t hstep[32][32];
+    for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++) hstep[y][x] = (y < 16) ? 1000 : 3000;
+    algo_build_edge_pro(hstep);
+    CHECK_INT(g_dir[15][10], 1);
+    algo_resample_into(hstep, 3, g_ident_pal, g_out_img);
+    int hmid = 0;
+    for (int y = 0; y < 240; y++) {
+        int v = g_out_img[y * 240 + 60];
+        if (v != iLo && v != iHi) hmid++;
+    }
+    CHECK(hmid <= 4);
+    // 3) 斜向边（沿 135° 方向 y+x=const）：EDGE PRO 对理想阶跃的误差应最小
+    uint16_t diag[32][32];
+    for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++) diag[y][x] = (x + y >= 32) ? 3000 : 1000;
+    algo_build_edge_pro(diag);
+    CHECK_INT(g_dir[10][21], 4);              // y+x=31 附近：最小梯度方向为 (1,-1)
+    auto diagErr = [&](int mode)->double {
+        algo_resample_into(diag, mode, g_ident_pal, g_out_img);
+        double acc = 0;
+        for (int dy = 0; dy < 240; dy++) {
+            int pv = 239 - dy;
+            double fy = g_pos_q8[pv] / 256.0;
+            for (int dx = 0; dx < 240; dx++) {
+                double fx = g_pos_q8[dx] / 256.0;
+                int idealV = (fx + fy >= 31.5) ? 3000 : 1000;
+                int idealIdx = (idealV * 180) >> 12;
+                int got = g_out_img[dy * 240 + dx];
+                acc += (double)(got - idealIdx) * (got - idealIdx);
+            }
+        }
+        return sqrt(acc / (240.0 * 240.0));
+    };
+    double e1 = diagErr(1), e2 = diagErr(2), e3 = diagErr(3);
+    printf("  info: diagonal step RMSE (palette idx): BICUBIC=%.3f EDGE+=%.3f EDGE_PRO=%.3f\n", e1, e2, e3);
+    CHECK(e3 < e2);
+    CHECK(e3 < e1);
+    // 4) 隔离单像元热点：不得被方向插值抹掉（方向回退 0，峰值保留）
+    uint16_t spot[32][32];
+    for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++) spot[y][x] = 1000;
+    spot[10][10] = 3000;
+    algo_build_edge_pro(spot);
+    CHECK_INT(g_dir[10][10], 0);
+    CHECK_INT(g_dirConf[10][10], 0);
+    int hotIdx = (3000 * 180) >> 12;
+    int sx = algo_src_to_out(10), sy = algo_src_to_out(10);
+    algo_resample_into(spot, 3, g_ident_pal, g_out_img);
+    CHECK_INT(g_out_img[(239 - sy) * 240 + sx], hotIdx);
+    CHECK(g_out_img[(239 - sy) * 240 + sx - 10] < hotIdx - 20);
+
+    // 5) 输出范围始终合法（EDGE PRO）
+    bool okRange = true;
+    algo_resample_into(diag, 3, g_ident_pal, g_out_img);
+    for (int i = 0; i < 240 * 240; i++) if (g_out_img[i] >= 180) okRange = false;
+    CHECK(okRange);
+}
+
+// ============================================================================
+// 测试 42：NUC 开关贯通视觉链（关闭立即停用但保留历史偏置，清零才删除）
+// ============================================================================
+static void test_42_nuc_switch_chain(){
+    reset_all();
+    ThermalFrame f;
+    memset(&f, 0, sizeof(f));
+    f.calibrated = 1; f.seq = 1; f.ms = 1000;
+    int32_t base = q8_from_celsius(25.0f);
+    for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++) f.q8[y][x] = base;
+    compute_stats(&f);
+    algo_process_frame(&f, ALGO_MODE_AUTO, true);
+    CHECK_INT(g_twork[10][10], base);
+    // 注入均匀偏置 +256（0.1°C）
+    for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++) g_nuc[y][x] = 256;
+    algo_recompute_visual(&f, ALGO_MODE_AUTO, true);      // 开启：偏置生效
+    bool onOk = true;
+    for (int y = 1; y < 31; y++) for (int x = 1; x < 31; x++)
+        if (g_twork[y][x] != base - 256) onOk = false;
+    CHECK(onOk);
+    CHECK_INT(g_tflt[10][10], base);                       // tflt 历史不被污染
+    algo_recompute_visual(&f, ALGO_MODE_AUTO, false);     // 关闭：暂停重算路径也必须立即停用
+    bool offOk = true;
+    for (int y = 1; y < 31; y++) for (int x = 1; x < 31; x++)
+        if (g_twork[y][x] != base) offOk = false;
+    CHECK(offOk);
+    CHECK_INT(g_nuc[10][10], 256);                         // 关闭不删除历史偏置
+    // 新帧 + NUC 关闭：不应用也不学习，偏置保持不变
+    f.ms += 120; f.seq++;
+    compute_stats(&f);
+    algo_process_frame(&f, ALGO_MODE_AUTO, false);
+    CHECK_INT(g_twork[10][10], base);
+    CHECK_INT(g_nuc[10][10], 256);
+    // 重新开启：历史偏置立即恢复作用
+    algo_recompute_visual(&f, ALGO_MODE_AUTO, true);
+    CHECK_INT(g_twork[10][10], base - 256);
+    // 清零命令：删除历史偏置
+    algo_nuc_reset();
+    algo_recompute_visual(&f, ALGO_MODE_AUTO, true);
+    CHECK_INT(g_twork[10][10], base);
+    CHECK_INT(g_nuc[10][10], 0);
+}
+
+// ============================================================================
+// 测试 43：无效像元不得参与视觉增强（噪声/NUC/双边/CLAHE/动态范围），仅显示修复
+// ============================================================================
+static void test_43_invalid_pixels(){
+    reset_all();
+    ThermalFrame f;
+    memset(&f, 0, sizeof(f));
+    f.calibrated = 1; f.seq = 1; f.ms = 1000;
+    int32_t base = q8_from_celsius(25.0f);
+    for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++) f.q8[y][x] = base;
+    f.q8[10][10] = base + 50000;             // 不可信高温像元
+    f.clippedCols[10] |= (1u << 10);
+    f.clipped = 1; f.roiClipped = 1;
+    compute_stats(&f);
+    algo_process_frame(&f, ALGO_MODE_AUTO, true);
+    printf("  info: invalid hot px: twork=%.3fC q12=%d  neighbor q12=%d ceil=%.2fC\n",
+           celsius_from_q8(g_twork[10][10]), (int)g_q12[10][10], (int)g_q12[10][9],
+           celsius_from_q8(g_ceil));
+    CHECK(abs((int)g_twork[10][10] - base) < 200);          // 仅显示修复为可信邻域值
+    CHECK(g_q12[10][10] < 3500);                            // 不得被映射为最高亮度
+    CHECK(abs((int)g_q12[10][10] - (int)g_q12[10][9]) < 600);
+    CHECK(abs((int)g_twork[10][9] - base) < 200);           // 可信邻居不受污染
+    CHECK(g_ceil < base + 5000);                            // 动态范围统计排除该像元
+    CHECK_INT(g_cl_lut[3][3][32], 4096);                    // CLAHE 端点仍归一化
+    CHECK_INT(g_cl_lut[1][1][0], 0);
+    // CLAHE 单调性（含无效样本的 tile 仍保持）
+    bool mono = true;
+    for (int tr = 0; tr < 4; tr++) for (int tc = 0; tc < 4; tc++)
+        for (int b = 1; b < 33; b++) if (g_cl_lut[tr][tc][b] < g_cl_lut[tr][tc][b - 1]) mono = false;
+    CHECK(mono);
+
+    // 2) 300 个无效像元随机巨幅跳变：噪声估计不得被污染
+    reset_all();
+    ThermalFrame g;
+    memset(&g, 0, sizeof(g));
+    g.calibrated = 1;
+    int32_t base2 = q8_from_celsius(30.0f);
+    for (int fr = 0; fr < 25; fr++) {
+        for (int y = 0; y < 32; y++) { g.clippedCols[y] = 0; for (int x = 0; x < 32; x++) g.q8[y][x] = base2; }
+        for (int k = 0; k < 300; k++) {
+            int idx = (k * 3) % 1024; // 300 个互不相同的分散位置
+            int yy = idx / 32, xx = idx % 32;
+            g.q8[yy][xx] = base2 + ((fr & 1) ? 25000 : -25000) + rnd_int(-3000, 3000);
+            g.clippedCols[yy] |= (1u << xx);
+        }
+        g.clipped = 300; g.roiClipped = 1; g.ms = (uint32_t)(fr * 120); g.seq = (uint32_t)(fr + 1);
+        algo_process_frame(&g, ALGO_MODE_AUTO, true);
+    }
+    printf("  info: noise with 300 wildly jumping invalid px: noiseQ8=%d\n", g_noiseQ8);
+    CHECK(g_noiseQ8 < 300);
+
+    // 3) NUC 学习跳过无效像元
+    reset_all();
+    for (int y = 0; y < 32; y++) {
+        g_invalid[y] = 0;
+        for (int x = 0; x < 32; x++) {
+            g_tflt[y][x] = base; g_nuc[y][x] = 0;
+            g_localAct[y][x] = 192; g_nucGuard[y][x] = 0;
+        }
+    }
+    g_tflt[10][10] = base + 400; g_invalid[10] |= (1u << 10); // 无效像元
+    g_tflt[20][20] = base + 400;                              // 有效像元
+    algo_nuc_learn(ALGO_MODE_AUTO, true);
+    CHECK_INT(g_nuc[10][10], 0);
+    CHECK(abs((int)g_nuc[20][20]) > 0);
+    CHECK_INT(g_nuc[10][9], 0);                               // 无效像元的邻居也不学习
+
+    // 4) 全部像元无效：不崩溃、输出范围合法
+    reset_all();
+    ThermalFrame h;
+    memset(&h, 0, sizeof(h));
+    h.calibrated = 1;
+    for (int y = 0; y < 32; y++) { h.clippedCols[y] = 0xFFFFFFFFu; for (int x = 0; x < 32; x++) h.q8[y][x] = base; }
+    h.clipped = 1024; h.roiClipped = 1;
+    algo_process_frame(&h, ALGO_MODE_HDR, true);
+    bool ok = true;
+    for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++) if (g_q12[y][x] > 4095) ok = false;
+    CHECK(ok);
+}
+
+// ============================================================================
+// 测试 44：局部信噪比自适应 CLAHE 权重
+// ============================================================================
+static void test_44_adaptive_clahe(){
+    reset_all();
+    ThermalFrame f;
+    memset(&f, 0, sizeof(f));
+    f.calibrated = 1; f.seq = 1; f.ms = 1000;
+    int32_t base = q8_from_celsius(25.0f);
+    for (int y = 0; y < 32; y++) {
+        for (int x = 0; x < 32; x++) {
+            if (x < 16) f.q8[y][x] = base;                                   // 左半：平坦
+            else f.q8[y][x] = base + (x & 3) * 900 + (y & 3) * 400;          // 右半：强结构
+        }
+    }
+    compute_stats(&f);
+    algo_process_frame(&f, ALGO_MODE_HDR, true);
+    CHECK_INT(g_clahe_weight, 5);
+    int flatMax = 0, edgeMin = 999, allMax = 0;
+    for (int tr = 0; tr < 4; tr++) {
+        for (int tc = 0; tc < 2; tc++) if (g_cl_wt[tr][tc] > flatMax) flatMax = g_cl_wt[tr][tc];
+        for (int tc = 2; tc < 4; tc++) if (g_cl_wt[tr][tc] < edgeMin) edgeMin = g_cl_wt[tr][tc];
+        for (int tc = 0; tc < 4; tc++) if (g_cl_wt[tr][tc] > allMax) allMax = g_cl_wt[tr][tc];
+    }
+    printf("  info: HDR CLAHE weight Q8: flatMax=%d edgeMin=%d allMax=%d (max=160)\n", flatMax, edgeMin, allMax);
+    CHECK(flatMax <= 32);                    // 平坦高噪声区：约 0~12.5%
+    CHECK(edgeMin >= 100);                   // 清晰结构/高动态区：>= 约 39%
+    CHECK(edgeMin > flatMax + 50);
+    CHECK(allMax <= 160);                    // 不超过 HDR 62.5% 上限
+    // AUTO：权重上限缩放为 2/8 = 64
+    f.ms += 120; f.seq++;
+    compute_stats(&f);
+    algo_process_frame(&f, ALGO_MODE_AUTO, true);
+    int allMaxA = 0;
+    for (int tr = 0; tr < 4; tr++) for (int tc = 0; tc < 4; tc++)
+        if (g_cl_wt[tr][tc] > allMaxA) allMaxA = g_cl_wt[tr][tc];
+    printf("  info: AUTO CLAHE weight max=%d (max=64)\n", allMaxA);
+    CHECK(allMaxA <= 64);
+    CHECK(allMaxA > 20);
+}
+
+// ============================================================================
+// 测试 45：BLIND 电偏置 Q8 定点平滑（α 调度：1 -> 1/2 -> 1/8，整体漂移 1/4）
+// ============================================================================
+static void blind_set_pixel(int slot, int m, int n, uint16_t v){
+    int pos = 2 * n + DevConst.DataPos + m * 2 * DevConst.PixelPerRow;
+    RAMoutput[slot][pos] = (uint8_t)(v >> 8);
+    RAMoutput[slot][pos + 1] = (uint8_t)(v & 0xFF);
+}
+static void blind_fill_all(uint16_t top, uint16_t bot){
+    for (int m = 0; m < 4; m++)
+        for (int n = 0; n < 32; n++) {
+            blind_set_pixel(4, m, n, top);
+            blind_set_pixel(5, m, n, bot);
+        }
+}
+static void test_45_blind_iir(){
+    reset_all();
+    memset(RAMoutput, 0, sizeof(RAMoutput));
+    memset(eloffset, 0, sizeof(eloffset));
+    memset(eloffset_q8, 0, sizeof(eloffset_q8));
+    eloffset_inited = false;
+    blind_conv_count = 0;
+    // 1) 首次 BLIND：α=1 直接初始化（Q8 定点历史）
+    blind_fill_all(1000, 2000);
+    apply_blind_offsets();
+    CHECK_INT(blind_conv_count, 1);
+    CHECK_INT(diag_blind_alpha, 255);
+    CHECK(eloffset_inited);
+    CHECK_INT(eloffset[0][5], 1000);
+    CHECK_INT(eloffset[7][5], 2000);
+    CHECK_INT(eloffset_q8[0][5], 1000 * 256);
+    CHECK_INT(eloffset_q8[7][5], 2000 * 256);
+    CHECK_INT(eloffset[3][31], 1000);
+    CHECK_INT(eloffset[4][31], 2000);
+    // 2) 随后 5 次（第 2..6 次）：α=1/2 快速跟随
+    blind_fill_all(1200, 2200);
+    int32_t expTopQ8 = 1000 * 256, expBotQ8 = 2000 * 256;
+    for (uint16_t k = 2; k <= 6; k++) {
+        apply_blind_offsets();
+        CHECK_INT(blind_conv_count, k);
+        CHECK_INT(diag_blind_alpha, 128);
+        expTopQ8 += (1200 * 256 - expTopQ8 + 1) / 2;
+        expBotQ8 += (2200 * 256 - expBotQ8 + 1) / 2;
+        CHECK_INT(eloffset_q8[0][5], expTopQ8);
+        CHECK_INT(eloffset_q8[7][5], expBotQ8);
+        CHECK_INT(eloffset[0][5], (expTopQ8 + 128) >> 8);
+        CHECK_INT(eloffset[7][5], (expBotQ8 + 128) >> 8);
+    }
+    CHECK_INT(eloffset[0][5], 1194);
+    // 3) 稳定阶段 α=1/8；小幅 +1 计数漂移通过 Q8 小数位逐步累积（整数舍入不会停滞）
+    int32_t q8Top = eloffset_q8[0][5];
+    int32_t q8Bot = eloffset_q8[7][5];
+    blind_fill_all(1201, 2201);
+    for (int k = 0; k < 4; k++) {
+        apply_blind_offsets();
+        CHECK_INT(diag_blind_alpha, 32);
+        int32_t dT = 1201 * 256 - q8Top;
+        q8Top += (dT >= 0) ? ((dT + 4) / 8) : -(((-dT) + 4) / 8);
+        int32_t dB = 2201 * 256 - q8Bot;
+        q8Bot += (dB >= 0) ? ((dB + 4) / 8) : -(((-dB) + 4) / 8);
+        CHECK_INT(eloffset_q8[0][5], q8Top);
+        CHECK_INT(eloffset_q8[7][5], q8Bot);
+    }
+    CHECK_INT(eloffset_q8[0][5], 306368);          // 1197.375（小数位保留）
+    CHECK_INT(eloffset[0][5], 1197);               // 整数视图从 1194 → 1197，未被四舍五入卡住
+    CHECK_INT(eloffset[7][5], 2197);
+    // 4) 整体电漂移（全部 256 个 BLIND 数据均值变化 >= 32 计数）：α 提升为 1/4
+    blind_fill_all(1301, 2301);
+    int32_t oldTop = eloffset_q8[0][5], oldBot = eloffset_q8[7][5];
+    apply_blind_offsets();
+    CHECK_INT(diag_blind_alpha, 64);
+    int32_t dT = 1301 * 256 - oldTop;
+    int32_t dB = 2301 * 256 - oldBot;
+    CHECK_INT(eloffset_q8[0][5], oldTop + (dT + 2) / 4);
+    CHECK_INT(eloffset_q8[7][5], oldBot + (dB + 2) / 4);
+    // 5) 驱动重新启动：清空 Q8/整数历史与计数、初始化标志
+    sensor_start_acquisition();
+    CHECK_INT(blind_conv_count, 0);
+    CHECK(!eloffset_inited);
+    CHECK_INT(diag_blind_alpha, 0);
+    bool zero = true;
+    for (int r = 0; r < 8; r++) for (int n = 0; n < 32; n++)
+        if (eloffset[r][n] != 0 || eloffset_q8[r][n] != 0) zero = false;
+    CHECK(zero);
+}
+
+// ============================================================================
+// 测试 46：传感器异常恢复逻辑（连续错误计数、零星错误不触发 TRIM）
+// ============================================================================
+static void test_46_error_recovery(){
+    reset_all(); build_valid_eeprom();
+    CHECK(test_boot());
+    CHECK(run_until_publish());
+    int trim0 = g_bus.trim_writes;
+    // 三次相隔成功的偶发短读错误：每次成功后 acq_err_consec 清零，不得触发 TRIM 重写
+    for (int k = 0; k < 3; k++) {
+        g_bus.inject_short = true;
+        g_bus.inject_short_reg = 0x0A; // TOP_HALF
+        g_bus.inject_short_len = 50;
+        uint8_t e0 = diag_read_err;
+        int guard = 0;
+        while (diag_read_err == e0 && guard++ < 20000) sensor_loop();
+        CHECK_INT(diag_read_err, (uint8_t)(e0 + 1));
+        CHECK(run_until_publish());
+        CHECK_INT(acq_err_consec, 0);
+        CHECK_INT(g_bus.trim_writes, trim0);
+    }
+    // 连续 3 次失败（期间没有成功块）：触发 100ms 退避 + TRIM 重写
+    g_bus.never_eoc = true;
+    uint8_t e1 = diag_read_err;
+    int guard = 0;
+    while ((uint8_t)(diag_read_err - e1) < 3 && guard++ < 200000) sensor_loop();
+    CHECK((uint8_t)(diag_read_err - e1) >= 3);
+    guard = 0;
+    while (g_bus.trim_writes == trim0 && guard++ < 200000) sensor_loop();
+    CHECK(g_bus.trim_writes > trim0);
+    g_bus.never_eoc = false;
+    CHECK(run_until_publish());
+    CHECK_INT(acq_err_consec, 0);
+    CHECK(diag_read_err >= (uint8_t)(e1 + 3));
+}
+
+// ============================================================================
+// 测试 47：弱热点运动响应（0.5°C 单像元热点在均匀噪声中每帧移动 1 列）
+// ============================================================================
+static void test_47_weak_hotspot_motion(){
+    reset_all();
+    g_rng = 4242;
+    ThermalFrame f;
+    memset(&f, 0, sizeof(f));
+    f.calibrated = 1;
+    int32_t base = q8_from_celsius(25.0f);
+    for (int fr = 0; fr < 60; fr++) {
+        for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++) f.q8[y][x] = base + (int32_t)uniform6_sum_q8();
+        f.ms = (uint32_t)(fr * 120); f.seq = (uint32_t)(fr + 1);
+        compute_stats(&f);
+        algo_process_frame(&f, ALGO_MODE_AUTO, false);
+    }
+    int noise = g_noiseQ8;
+    CHECK(noise > 600 && noise < 900);
+    const int32_t C = 1280; // 0.5°C
+    int hx = 4, hy = 12, dir = 1;
+    double accContrast = 0; int n = 0;
+    for (int fr = 0; fr < 40; fr++) {
+        hx += dir;
+        if (hx >= 27) dir = -1; else if (hx <= 4) dir = 1;
+        for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++) f.q8[y][x] = base + (int32_t)uniform6_sum_q8();
+        f.q8[hy][hx] += C;
+        f.ms = (uint32_t)((60 + fr) * 120); f.seq = (uint32_t)(61 + fr);
+        compute_stats(&f);
+        algo_process_frame(&f, ALGO_MODE_AUTO, false);
+        if (fr >= 10) {
+            double ring = (g_twork[hy][hx - 3] + g_twork[hy][hx + 3]
+                         + g_twork[hy - 3][hx] + g_twork[hy + 3][hx]) / 4.0;
+            accContrast += (double)g_twork[hy][hx] - ring;
+            n++;
+        }
+    }
+    double contrastC = accContrast / n / 2560.0;
+    printf("  info: moving weak hotspot C=0.500C: visual contrast=%.3fC (%.1f%%), noiseQ8=%d\n",
+           contrastC, 100.0 * contrastC / 0.5, noise);
+    CHECK(contrastC > 0.34);   // 老阈值(2n~4n)约 0.31C；新阈值(1.5n~3.5n)约 0.39C
+}
+
+// ============================================================================
+// 测试 48：温度计算 32 位快速路径/64 位回退路径与参考公式逐位一致
+// ============================================================================
+// 与驱动内 32 位平衡商/余数分解完全相同的参考实现（仅用于测试判定快/慢路径）
+static bool ref_fast_div(uint32_t pc, int64_t signal, int32_t* outQ){
+    if (signal < -2000000000LL || signal > 2000000000LL || pc == 0) return false;
+    const uint32_t K = 1600000000u;
+    uint32_t aa = K / pc;
+    uint32_t rr_u = K - aa * pc;
+    int32_t rr = (int32_t)rr_u;
+    if (rr_u > (pc >> 1)) { aa += 1; rr = (int32_t)(rr_u - pc); }
+    int32_t sig = (int32_t)signal;
+    uint32_t mag = (uint32_t)(sig < 0 ? -sig : sig);
+    uint32_t ar = (uint32_t)(rr < 0 ? -rr : rr);
+    if (!(mag <= (uint32_t)0x7FFFFFFF / (aa + 1u) &&
+          (ar == 0 || mag <= (uint32_t)0xFFFFFFFFu / ar))) return false;
+    uint32_t qmag = mag * aa;
+    if (ar != 0 && mag != 0) {
+        uint32_t prod = mag * ar;
+        uint32_t u = prod / pc;
+        if (rr > 0) qmag += u;
+        else { if (prod - u * pc != 0) u++; qmag -= u; }
+    }
+    *outQ = (sig < 0) ? -(int32_t)qmag : (int32_t)qmag;
+    return true;
+}
+
+static void test_48_temp_calc_equivalence(){
+    reset_all(); build_valid_eeprom();
+    CHECK(read_eeprom_checked());
+    g_rng = 99;
+    for (int y = 0; y < 32; y++) {
+        for (int x = 0; x < 32; x++) {
+            thgrad[y][x] = (int16_t)rnd_int(-800, 800);
+            thoffset[y][x] = (int16_t)rnd_int(-4000, 4000);
+            vddcompgrad[y & 7][x] = (int16_t)rnd_int(-300, 300);
+            vddcompoff[y & 7][x] = (int16_t)rnd_int(-2000, 2000);
+            data_pixel[y][x] = (uint16_t)rnd_int(0, 65535);
+            eloffset[y & 7][x] = (uint16_t)rnd_int(0, 3000);
+        }
+    }
+    for (int i = 0; i < 1024; i++) pixc_static[i] = (uint32_t)rnd_int(60000, 160000);
+    // 强制一个像元走 64 位回退路径（PixC 很小，signal 远超 32 位分解安全范围）
+    data_pixel[5][5] = 60000;
+    thgrad[5][5] = 0; thoffset[5][5] = 0; eloffset[5 & 7][5] = 0;
+    pixc_static[5 * 32 + 5] = 20000;
+    ptat_av_uint16 = 2200; vdd_av_uint16 = 2300; Ta = 2982;
+    gradscale_div = 256; vddscgrad_div = 256; vddscoff_div = 256;
+    static int32_t vddCorr[8][32];
+    int32_t vdd_ref = vdd_ref_calc(ptat_av_uint16, vddth1, vddth2, ptatth1, ptatth2);
+    int32_t dv = (int32_t)vdd_av_uint16 - (int32_t)vddth1 - vdd_ref;
+    for (int r = 0; r < 8; r++)
+        for (int n = 0; n < 32; n++) {
+            // 参考：原 64 位除法写法（除数 2^8=256，与符号-幅值移位逐位一致）
+            int64_t gradTerm = ((int64_t)(int32_t)vddcompgrad[r][n] * (int64_t)ptat_av_uint16) / (int64_t)vddscgrad_div
+                             + (int64_t)(int32_t)vddcompoff[r][n];
+            vddCorr[r][n] = (int32_t)((gradTerm * (int64_t)dv) / (int64_t)vddscoff_div);
+        }
+    ThermalFrame fr;
+    memset(&fr, 0, sizeof(fr));
+    calculate_pixel_temp_into_frame(&fr);
+    int col = 0, dt = 0; bool taOk = false;
+    temp_lut_column(Ta, &col, &dt, &taOk);
+    CHECK(taOk);
+    bool sameQ = true, sameClip = true, sameAd = true;
+    int fastCnt = 0, slowCnt = 0;
+    for (int m = 0; m < 32; m++) {
+        int row8 = (m & 3) + (m >= 16 ? 4 : 0);
+        uint32_t clipRef = 0;
+        for (int n = 0; n < 32; n++) {
+            int idx = m * 32 + n;
+            int64_t signal = (int64_t)data_pixel[m][n];
+            signal -= ((int64_t)(int32_t)thgrad[m][n] * (int64_t)ptat_av_uint16) / (int64_t)gradscale_div;
+            signal -= (int64_t)(int32_t)thoffset[m][n];
+            signal -= (int64_t)eloffset[row8][n];
+            signal -= (int64_t)vddCorr[row8][n];
+            int64_t ad16 = signal * 16 * (int64_t)PCSCALEVAL / (int64_t)pixc_static[idx] + (int64_t)TABLEOFFSET * 16;
+            int32_t qFast = 0;
+            if (ref_fast_div(pixc_static[idx], signal, &qFast)) {
+                int64_t adFast = (int64_t)qFast + (int64_t)TABLEOFFSET * 16;
+                if (adFast != ad16) sameAd = false;
+                fastCnt++;
+            } else {
+                slowCnt++;
+            }
+            bool inv = false;
+            int32_t q8 = temp_lut_eval(ad16, col, dt, &inv);
+            if (q8 != fr.q8[m][n]) {
+                if (sameQ) printf("  [DBG] mismatch m=%d n=%d ref=%d got=%d signal=%lld pc=%u\n",
+                                  m, n, (int)q8, (int)fr.q8[m][n], (long long)signal, pixc_static[idx]);
+                sameQ = false;
+            }
+            if (inv) clipRef |= (1u << n);
+        }
+        if (clipRef != fr.clippedCols[m]) sameClip = false;
+    }
+    printf("  info: temp calc 32/64-bit equivalence: fastPixels=%d fallbackPixels=%d\n", fastCnt, slowCnt);
+    CHECK(sameAd);
+    CHECK(sameQ);
+    CHECK(sameClip);
+    CHECK(fastCnt > 900);   // 绝大多数像元走 32 位快速路径
+    CHECK(slowCnt >= 1);    // 至少一个像元验证了 64 位回退
+}
+
+// ============================================================================
+// 测试 49：PTAT/VDD 特殊字合法性校验 + 未填满窗口的平均值
+// ============================================================================
+static void ram_set_special(int slot, uint16_t v){
+    RAMoutput[slot][DevConst.PTATPos] = (uint8_t)(v >> 8);
+    RAMoutput[slot][DevConst.PTATPos + 1] = (uint8_t)(v & 0xFF);
+}
+static void ram_set_all_specials(uint16_t v){
+    for (int i = 0; i < 4; i++) { ram_set_special(i, v); ram_set_special(9 - i, v); }
+}
+static void test_49_special_data_validation(){
+    reset_all();
+    have_ptat = false; have_vdd = false;
+    ptat_i = 0; use_ptat_buffer = 0;
+    vdd_i = 0; use_vdd_buffer = 0;
+    // 1) 未填满 10 个样本窗口：使用已有样本的平均值（不再使用最新单次采样）
+    ram_set_all_specials(1000);
+    CHECK(sort_data_channel(false));
+    CHECK_INT(ptat_av_uint16, 1000);
+    ram_set_all_specials(1200);                 // 跳变 200 <= max(256,1000/8) 允许
+    CHECK(sort_data_channel(false));
+    CHECK_INT(ptat_av_uint16, 1100);            // (1000+1200)/2
+    ram_set_all_specials(1000);
+    CHECK(sort_data_channel(false));
+    CHECK_INT(ptat_av_uint16, 1067);            // (1000+1200+1000+1)/3
+    CHECK_INT(ptat_i, 3);
+    // 填满 10 个样本后继续做 10 点滑动平均
+    for (int k = 0; k < 7; k++) { ram_set_all_specials(1100); CHECK(sort_data_channel(false)); }
+    CHECK_INT(use_ptat_buffer, 1);
+    // 样本为 1000,1200,1000, 7x1100 -> avg = (3200+7700+5)/10 = 1090
+    CHECK_INT(ptat_av_uint16, 1090);
+    // 2) 全 0 / 全 0xFFFF：拒绝
+    have_ptat = false; ptat_i = 0; use_ptat_buffer = 0;
+    ram_set_all_specials(0);
+    CHECK(!sort_data_channel(false));
+    CHECK(!have_ptat);
+    ram_set_all_specials(0xFFFF);
+    CHECK(!sort_data_channel(false));
+    CHECK(!have_ptat);
+    // 3) 8 个特殊字离散度过大：拒绝
+    ram_set_all_specials(3000);
+    ram_set_special(1, 3400);                   // 400 > max(64, 3000/16=187)
+    CHECK(!sort_data_channel(false));
+    CHECK(!have_ptat);
+    // 4) 相对历史趋势跳变过大：拒绝；小变化接受
+    ram_set_all_specials(3000);
+    CHECK(sort_data_channel(false));
+    CHECK(have_ptat);
+    uint16_t base = ptat_av_uint16;
+    CHECK_INT(base, 3000);
+    ram_set_all_specials(4000);                 // +1000 > 12.5%*3000=375
+    CHECK(!sort_data_channel(false));
+    CHECK_INT(ptat_av_uint16, base);
+    ram_set_all_specials(3100);                 // +100 正常
+    CHECK(sort_data_channel(false));
+    CHECK_INT(ptat_av_uint16, (3000 + 3100 + 1) / 2);
+    // 5) VDD 同样生效
+    have_vdd = false; vdd_i = 0; use_vdd_buffer = 0;
+    ram_set_all_specials(0);
+    CHECK(!sort_data_channel(true));
+    CHECK(!have_vdd);
+    // 6) 驱动集成：传感器输出全 0 特殊字时不得发布可信帧，恢复后重新出帧
+    reset_all(); build_valid_eeprom();
+    CHECK(test_boot());
+    CHECK(run_until_publish());
+    uint32_t seqBefore = frame_bus_next_seq();
+    sensor_set_specials(0);                     // 8 个 PTAT/VDD 特殊字变为 0
+    uint32_t e0 = diag_read_err;
+    int guard = 0;
+    while (diag_read_err == e0 && guard++ < 100000) sensor_loop();
+    CHECK(diag_read_err == e0 + 1);
+    CHECK_INT(acq_state, ACQ_RETRY);
+    CHECK(!have_ptat && !have_vdd);
+    CHECK_INT(frame_bus_next_seq(), seqBefore); // 未发布异常帧
+    sensor_set_specials(2982);                  // 恢复正常特殊字
+    CHECK(run_until_publish());
+    CHECK(frame_bus_next_seq() > seqBefore);
+}
+
+// ============================================================================
+// 测试 50：超时漏洞（EOC 已完成但 CPU 延迟读取）+ 整帧最大采集跨度
+// ============================================================================
+static void test_50_timeout_and_frame_span(){
+    reset_all(); build_valid_eeprom();
+    CHECK(test_boot());
+    CHECK(run_until_publish());
+    // A) 推进到某块正在轮询，然后模拟 CPU 被阻塞 2 秒（期间 EOC 已置位）
+    int guard = 0;
+    while (!(acq_state == ACQ_POLL && !cur_blind && cur_block == 1) && guard++ < 200000) sensor_loop();
+    CHECK(acq_state == ACQ_POLL);
+    CHECK_INT(cur_block, 1);
+    uint32_t e0 = diag_read_err;
+    uint32_t seq0 = frame_bus_next_seq();
+    g_mock_time_us += 2000000ULL;                 // 2 秒后才回来读状态（EOC 早已置位）
+    guard = 0;
+    while (diag_read_err == e0 && guard++ < 50) sensor_loop();
+    CHECK_INT(diag_read_err, e0 + 1);             // 必须判超时，不能把 2 秒前的转换当新帧
+    CHECK_INT(acq_state, ACQ_RETRY);
+    CHECK_INT(frame_bus_next_seq(), seq0);        // 未发布
+    CHECK(run_until_publish());
+    // B) 单块转换都在截止时间内，但整幅图像 4 块总跨度超限：整帧丢弃
+    uint32_t e1 = diag_read_err;
+    uint32_t seq1 = frame_bus_next_seq();
+    g_bus.mock_conv_us = 300000;                  // 每块 300ms（< 单块超时 ~466ms），整帧 ~1.2s > 跨度上限 ~0.99s
+    guard = 0;
+    while (diag_read_err == e1 && guard++ < 200000) sensor_loop();
+    CHECK_INT(diag_read_err, e1 + 1);
+    CHECK_INT(acq_state, ACQ_RETRY);
+    CHECK_INT(frame_bus_next_seq(), seq1);        // 整帧被丢弃，未进入发布
+    g_bus.mock_conv_us = 2000;                    // 恢复正常速度
+    CHECK(run_until_publish());
+    CHECK(frame_bus_next_seq() > seq1);
+}
+
+// ============================================================================
+// 测试 51：MCTF 全局运动补偿（平移纹理跟踪 / 静态 & 平坦场景拒绝位移）
+// ============================================================================
+static double mctf_scene_c(int x, int y, int fr){
+    const double PI = 3.14159265358979323846;
+    return 25.0 + 1.2 * sin(2.0 * PI * (x - fr) / 8.0) + 0.8 * cos(2.0 * PI * (y - fr) / 8.0);
+}
+static void run_mctf_pan(bool enable, double* outRmse, int* outValid, int* outCorrect){
+    g_mctf_enable = enable;
+    algo_reset();
+    g_rng = 777;
+    ThermalFrame f;
+    memset(&f, 0, sizeof(f));
+    f.calibrated = 1;
+    int validShifts = 0, correctShifts = 0;
+    double errAcc = 0; long nErr = 0;
+    for (int fr = 0; fr < 60; fr++) {
+        for (int y = 0; y < 32; y++)
+            for (int x = 0; x < 32; x++)
+                f.q8[y][x] = q8_from_celsius((float)mctf_scene_c(x, y, fr)) + uniform6_sum_q8();
+        f.ms = (uint32_t)(fr * 120); f.seq = (uint32_t)(fr + 1);
+        compute_stats(&f);
+        algo_process_frame(&f, ALGO_MODE_AUTO, false);
+        if (fr >= 10 && g_shiftValid) {
+            validShifts++;
+            if (g_shiftX == -1 && g_shiftY == -1) correctShifts++;
+        }
+        if (fr >= 20) {
+            for (int y = 4; y < 28; y++) for (int x = 4; x < 28; x++) {
+                double e = (g_twork[y][x] / 2560.0 - 273.15) - mctf_scene_c(x, y, fr);
+                errAcc += e * e; nErr++;
+            }
+        }
+    }
+    *outRmse = sqrt(errAcc / (double)nErr);
+    *outValid = validShifts; *outCorrect = correctShifts;
+}
+static void test_51_mctf_global_motion(){
+    double rmseOn, rmseOff; int validOn, correctOn, validOff, correctOff;
+    run_mctf_pan(true, &rmseOn, &validOn, &correctOn);
+    run_mctf_pan(false, &rmseOff, &validOff, &correctOff);
+    g_mctf_enable = true;
+    printf("  info: panning 60f: MCTF ON valid=%d correct=%d RMSE=%.4fC | OFF valid=%d RMSE=%.4fC\n",
+           validOn, correctOn, rmseOn, validOff, rmseOff);
+    CHECK(validOn >= 45);                 // 绝大部分帧识别到全局位移
+    CHECK(correctOn >= validOn - 2);      // 位移方向/大小正确 (-1,-1)
+    CHECK_INT(validOff, 0);
+    CHECK(rmseOn < rmseOff - 0.02);       // 对齐后跟踪误差明显下降
+    CHECK(rmseOn < 0.30);
+    // 静态纹理：不得误判为运动
+    algo_reset(); g_rng = 555;
+    ThermalFrame f; memset(&f, 0, sizeof(f)); f.calibrated = 1;
+    int staticValid = 0;
+    for (int fr = 0; fr < 30; fr++) {
+        for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++)
+            f.q8[y][x] = q8_from_celsius((float)mctf_scene_c(x, y, 0)) + uniform6_sum_q8();
+        f.ms = (uint32_t)(fr * 120); f.seq = (uint32_t)(fr + 1);
+        compute_stats(&f); algo_process_frame(&f, ALGO_MODE_AUTO, false);
+        if (fr >= 3 && g_shiftValid) staticValid++;
+    }
+    CHECK_INT(staticValid, 0);
+    // 平坦噪声场景：纹理不足以配准 → 拒绝位移
+    algo_reset(); g_rng = 888;
+    int32_t base = q8_from_celsius(25.0f);
+    int flatShift = 0;
+    for (int fr = 0; fr < 60; fr++) {
+        for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++) f.q8[y][x] = base + (int32_t)uniform6_sum_q8();
+        f.ms = (uint32_t)(fr * 120); f.seq = (uint32_t)(fr + 1);
+        compute_stats(&f); algo_process_frame(&f, ALGO_MODE_AUTO, false);
+        if (g_shiftValid) flatShift++;
+    }
+    CHECK_INT(flatShift, 0);
+}
+
+// ============================================================================
+// 测试 52：1°C 单像元热点逐帧移动（高噪声 0.566°C RMS）— 空间联合运动检测
+//   复现审查文档 #7 场景：统计热点保留温差与上一位置残留
+// ============================================================================
+static void run_moving_spot(uint8_t mode, int mult, double* hotC, double* ghostC, int* noiseOut){
+    algo_reset();
+    g_rng = 12345;
+    ThermalFrame f;
+    memset(&f, 0, sizeof(f));
+    f.calibrated = 1;
+    int32_t base = q8_from_celsius(25.0f);
+    const int32_t C = 2560; // 1.0C
+    static int py[1024], px[1024];
+    int np = 0;
+    for (int y = 2; y <= 29; y++) {
+        if ((y & 1) == 0) { for (int x = 2; x <= 29; x++) { py[np] = y; px[np] = x; np++; } }
+        else              { for (int x = 29; x >= 2; x--) { py[np] = y; px[np] = x; np++; } }
+    }
+    double sumCur = 0, sumPrev = 0; int n = 0;
+    for (int fr = 0; fr < np + 40; fr++) {
+        for (int y = 0; y < 32; y++)
+            for (int x = 0; x < 32; x++) {
+                int32_t s = 0;
+                for (int i = 0; i < 6; i++) s += (int32_t)(rnd() % 1025u) - 512;
+                f.q8[y][x] = base + s * mult;
+            }
+        int pi = fr < np ? fr : np - 1;
+        int hy = py[pi], hx = px[pi];
+        f.q8[hy][hx] += C;
+        f.ms = (uint32_t)(fr * 120); f.seq = (uint32_t)(fr + 1);
+        compute_stats(&f);
+        algo_process_frame(&f, mode, false);
+        if (fr >= 40) {
+            int oy = py[pi - 1], ox = px[pi - 1];
+            int64_t bgSum = 0; int bgN = 0;
+            for (int y = 1; y < 31; y++) for (int x = 1; x < 31; x++) {
+                if (abs(y - hy) <= 1 && abs(x - hx) <= 1) continue;
+                if (abs(y - oy) <= 1 && abs(x - ox) <= 1) continue;
+                bgSum += g_twork[y][x]; bgN++;
+            }
+            double bg = (double)bgSum / bgN;
+            sumCur += (g_twork[hy][hx] - bg) / 2560.0;
+            sumPrev += (g_twork[oy][ox] - bg) / 2560.0;
+            n++;
+        }
+    }
+    *hotC = sumCur / n;
+    *ghostC = sumPrev / n;
+    *noiseOut = g_noiseQ8;
+}
+static void test_52_moving_1c_hotspot_response(){
+    struct R { uint8_t mode; const char* name; double hotMinLow; double hotMinHigh; double ghostMaxLow; double ghostMaxHigh; };
+    const R rs[3] = {
+        {ALGO_MODE_AUTO,   "AUTO",   0.88, 0.65, 0.09, 0.20},   // 审查基线：低 0.841/0.152，高 0.551/0.236
+        {ALGO_MODE_SMOOTH, "SMOOTH", 0.88, 0.47, 0.09, 0.22},   // 审查基线：低 0.773/0.179，高 0.359/0.205
+        {ALGO_MODE_HDR,    "HDR",    0.88, 0.70, 0.09, 0.20},   // 审查基线：低 0.860/0.158，高 0.591/0.250
+    };
+    for (int i = 0; i < 3; i++) {
+        double hot, ghost; int nq;
+        // 低噪声（RMS 0.283°C）
+        run_moving_spot(rs[i].mode, 1, &hot, &ghost, &nq);
+        printf("  info: low-noise  (0.283C) 1C moving spot %-6s: hotspot=%.3fC ghost=%.3fC noiseQ8=%d\n",
+               rs[i].name, hot, ghost, nq);
+        CHECK(hot > rs[i].hotMinLow);
+        CHECK(ghost < rs[i].ghostMaxLow);
+        // 高噪声（RMS 0.566°C）
+        run_moving_spot(rs[i].mode, 2, &hot, &ghost, &nq);
+        printf("  info: high-noise (0.566C) 1C moving spot %-6s: hotspot=%.3fC ghost=%.3fC noiseQ8=%d\n",
+               rs[i].name, hot, ghost, nq);
+        CHECK(hot > rs[i].hotMinHigh);
+        CHECK(ghost < rs[i].ghostMaxHigh);
+    }
+}
+
+// ============================================================================
 // main
 // ============================================================================
 #define RUN_TEST(name, fn) do { g_cur = name; int f0 = g_fail; printf("== %s\n", name); fn(); printf("   -> %s\n", (g_fail == f0) ? "PASS" : "FAIL"); } while(0)
@@ -1316,11 +2142,23 @@ int main(){
     RUN_TEST("31/32/33 interpolation vs 2D reference", test_31_32_33_interp);
     RUN_TEST("34 two hotspots dynamic range", test_34_two_hotspots);
     RUN_TEST("35 hotspot disappear no ghost", test_35_hotspot_disappear);
-    RUN_TEST("36 NUC does not pollute history", test_36_nuc_not_pollute_history);
+    RUN_TEST("36 NUC local-motion constraint & hotspot protection", test_36_nuc_local_motion_protection);
     RUN_TEST("37 CLAHE monotonic & endpoints", test_37_clahe_monotonic);
     RUN_TEST("38 300 random frame soak", test_38_random_frames_soak);
     RUN_TEST("39 multithread 20000 frames", test_39_multithread_bus);
     RUN_TEST("40 watchdog decision", test_40_watchdog);
+    RUN_TEST("41 EDGE PRO directional interpolation", test_41_edge_pro);
+    RUN_TEST("42 NUC switch through whole visual chain", test_42_nuc_switch_chain);
+    RUN_TEST("43 invalid pixels excluded from visual enhancement", test_43_invalid_pixels);
+    RUN_TEST("44 local-SNR adaptive CLAHE weights", test_44_adaptive_clahe);
+    RUN_TEST("45 BLIND electrical-offset IIR filter", test_45_blind_iir);
+    RUN_TEST("46 sensor error recovery logic", test_46_error_recovery);
+    RUN_TEST("47 weak hotspot motion response", test_47_weak_hotspot_motion);
+    RUN_TEST("48 temp calc 32/64-bit equivalence", test_48_temp_calc_equivalence);
+    RUN_TEST("49 PTAT/VDD special-word validation & partial-window average", test_49_special_data_validation);
+    RUN_TEST("50 conversion timeout & frame-span drop", test_50_timeout_and_frame_span);
+    RUN_TEST("51 MCTF global motion compensation", test_51_mctf_global_motion);
+    RUN_TEST("52 moving 1C hotspot response (low/high noise)", test_52_moving_1c_hotspot_response);
     printf("== synthetic noise (6x uniform [-512,512] Q8, 130 frames, dt=120ms)\n");
     test_synthetic_noise();
 

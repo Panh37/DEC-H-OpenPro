@@ -5,7 +5,7 @@
 #include <string.h>
 #include "comm_bus.h"
 
-#define DEC_H_VERSION "v6.3"
+#define DEC_H_VERSION "v6.5"
 #define BOOT_WARM_FRAMES 2      // 开机预热 = 2 幅真正完成 BLIND/PTAT/VDD 并可发布的完整温度帧
 
 // 横屏界面布局（rotation 1：280 x 240）
@@ -42,7 +42,7 @@ inline const char* colormap_name(uint8_t i){
 // ================= UI 状态（全部由核心1读写） =================
 int brightness = 255;
 uint16_t test_point[2] = {UI_IMG_X + UI_IMG_W / 2, UI_IMG_Y + UI_IMG_H / 2}; // 固定光标屏幕坐标
-uint8_t interp_mode = 2;  // 插值算法：0=NEAREST 1=BICUBIC 2=EDGE+（默认）
+uint8_t interp_mode = 2;  // 插值算法：0=NEAREST 1=BICUBIC 2=EDGE+（默认） 3=EDGE PRO
 bool flag_in_photo_mode = false;  // 是否正处于暂停模式(画面冻结)
 bool flag_fahrenheit = false;     // 华氏度显示开关
 bool flag_streaming = false;      // 串口连续图传开关（仅核心0使用）
@@ -65,8 +65,8 @@ volatile uint8_t ui_redraw_bits = 0;
 inline void ui_request_redraw(uint8_t bits){ ui_redraw_bits |= bits; }
 
 inline const char* interp_mode_name(uint8_t m){
-    static const char* names[] = {"NEAREST", "BICUBIC", "EDGE+"};
-    if (m > 2) return "?";
+    static const char* names[] = {"NEAREST", "BICUBIC", "EDGE+", "EDGE PRO"};
+    if (m > 3) return "?";
     return names[m];
 }
 

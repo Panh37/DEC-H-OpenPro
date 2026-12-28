@@ -92,15 +92,17 @@ uint32_t id;
 unsigned long ptatoff;
 float ptatgr_float, ptatoff_float, pixcmin, pixcmax, bw;
 uint32_t pixc_static[NUMBER_OF_PIXEL];        // v6.3: 静态 PixC（不再 malloc）
-uint32_t *pixc2_0 = pixc_static;
-uint32_t *pixc2 = pixc_static;
 
 // ---------------------------------------------------------------------------
 // 传感器数据
 // ---------------------------------------------------------------------------
 unsigned short data_pixel[PIXEL_PER_COLUMN][PIXEL_PER_ROW];   // 原始 ADC 值
 unsigned char RAMoutput[2 * NUMBER_OF_BLOCKS + 2][BLOCK_LENGTH]; // 10 x 258
-unsigned short eloffset[ROW_PER_BLOCK * 2][PIXEL_PER_ROW];       // 8 x 32
+unsigned short eloffset[ROW_PER_BLOCK * 2][PIXEL_PER_ROW];       // 8 x 32（整数视图，用于温度补偿）
+int32_t eloffset_q8[ROW_PER_BLOCK * 2][PIXEL_PER_ROW];           // v6.5: Q8 定点电偏置历史（带小数位）
+bool    eloffset_inited = false;                                 // 首次真实 BLIND 是否已初始化
+uint16_t blind_conv_count = 0;                                   // 已完成的 BLIND 转换次数（电偏置滤波用）
+uint8_t  diag_blind_alpha = 0;                                   // 最近一次 BLIND 平滑系数（诊断：1/2=128,1/4=64,1/8=32）
 uint16_t ptat_buffer[PTAT_BUFFER_SIZE];
 uint16_t vdd_buffer[VDD_BUFFER_SIZE];
 uint8_t use_ptat_buffer = 0, ptat_i = 0;
@@ -136,6 +138,7 @@ bool     have_ptat = false, have_vdd = false;
 uint16_t images_done = 0;           // 已完成的正常图像数
 uint32_t acq_conv_us = 0, acq_wait_us = 0, acq_timeout_us = 0;
 uint32_t acq_t_start = 0, acq_t_poll = 0, acq_retry_at = 0;
+uint32_t acq_frame_t0 = 0;   // 当前完整图像（block0 开始）的起始时间（micros）
 uint8_t  acq_err_consec = 0;
 bool     acq_need_trim = false;
 
@@ -290,7 +293,7 @@ bool read_eeprom_arrays(){
       double v = (double)pixcmin + ((double)pixcmax - (double)pixcmin) * (double)pij / 65535.0;
       v = v * (double)epsilon * (double)globalgain / 1000000.0;
       uint32_t pc = (uint32_t)(v + 0.5);
-      if (pc == 0) pixc_ok = false;
+      if (pc == 0 || pc > 0x7FFFFFFFu) pixc_ok = false; // v6.4: 拒绝溢出 int32 的异常 PixC
       pixc_static[ar * PIXEL_PER_ROW + n] = pc;
     }
   }
@@ -403,13 +406,89 @@ uint16_t calc_timert(uint8_t clk, uint8_t mbit){
 
 // ---------------------------------------------------------------------------
 // 电偏置 BLIND 数据 -> eloffset（slots 4/5，独立于正常图像块缓存）
+// v6.5：带小数位（Q8）的指数平滑，恢复并改进原厂 10 点移动平均：
+//   * 首次真实 BLIND：α=1 直接初始化
+//   * 随后 5 次 BLIND（启动稳定阶段）：α=1/2 快速跟随
+//   * 正常稳定阶段：α=1/8；检测到整体电漂移（256 个电偏置均值变化 >= 32 ADC 计数）
+//     时提升为 α=1/4
+//   * 历史值保留 Q8 小数位（eloffset_q8），小幅漂移不会因整数四舍五入而停滞；
+//     温度补偿使用四舍五入后的整数视图 eloffset
+//   * 8x32 组电偏置（上下半区各 4 行循环），任一采样噪声都会影响每隔 4 行的像元，
+//     因此必须平滑后再进入补偿
 // ---------------------------------------------------------------------------
+#define ELOFFSET_FAST_BLINDS   5      // 初始化后快速跟随（α=1/2）的 BLIND 次数
+#define ELOFFSET_DRIFT_Q8      (32 * 256) // 整体漂移阈值：32 个 ADC 计数（Q8）
 void apply_blind_offsets(){
+  uint16_t rawTop[ROW_PER_BLOCK][PIXEL_PER_ROW];
+  uint16_t rawBot[ROW_PER_BLOCK][PIXEL_PER_ROW];
+  int64_t sumRaw = 0, sumOld = 0;
   for (int m = 0; m < DevConst.RowPerBlock; m++) {
     for (int n = 0; n < DevConst.PixelPerRow; n++) {
       uint16_t pos = (uint16_t)(2 * n + DevConst.DataPos + m * 2 * DevConst.PixelPerRow);
-      eloffset[m][n] = drv_be16(&RAMoutput[DevConst.NumberOfBlocks][pos]);
-      eloffset[2 * DevConst.RowPerBlock - 1 - m][n] = drv_be16(&RAMoutput[DevConst.NumberOfBlocks + 1][pos]);
+      uint16_t nt = drv_be16(&RAMoutput[DevConst.NumberOfBlocks][pos]);
+      uint16_t nb = drv_be16(&RAMoutput[DevConst.NumberOfBlocks + 1][pos]);
+      rawTop[m][n] = nt;
+      rawBot[m][n] = nb;
+      sumRaw += (int64_t)nt + (int64_t)nb;
+      sumOld += (int64_t)eloffset_q8[m][n] + (int64_t)eloffset_q8[2 * DevConst.RowPerBlock - 1 - m][n];
+    }
+  }
+  const int32_t N = DevConst.RowPerBlock * DevConst.PixelPerRow * 2; // 256
+  if (!eloffset_inited) {
+    // 首次真实 BLIND：直接初始化
+    eloffset_inited = true;
+    blind_conv_count = 1;
+    diag_blind_alpha = 255; // α=1
+    for (int m = 0; m < DevConst.RowPerBlock; m++) {
+      int rowB = 2 * DevConst.RowPerBlock - 1 - m;
+      for (int n = 0; n < DevConst.PixelPerRow; n++) {
+        eloffset_q8[m][n] = (int32_t)rawTop[m][n] << 8;
+        eloffset_q8[rowB][n] = (int32_t)rawBot[m][n] << 8;
+        eloffset[m][n] = rawTop[m][n];
+        eloffset[rowB][n] = rawBot[m][n];
+      }
+    }
+    return;
+  }
+  blind_conv_count++;
+  // 平滑系数 num/den
+  int32_t num, den;
+  if (blind_conv_count <= 1 + ELOFFSET_FAST_BLINDS) {
+    num = 1; den = 2; diag_blind_alpha = 128;
+  } else {
+    int64_t meanDiffQ8 = (sumRaw << 8) / (int64_t)N - sumOld / (int64_t)N;
+    if (meanDiffQ8 < 0) meanDiffQ8 = -meanDiffQ8;
+    if (meanDiffQ8 >= (int64_t)ELOFFSET_DRIFT_Q8) { num = 1; den = 4; diag_blind_alpha = 64; }
+    else { num = 1; den = 8; diag_blind_alpha = 32; }
+  }
+  for (int m = 0; m < DevConst.RowPerBlock; m++) {
+    int rowB = 2 * DevConst.RowPerBlock - 1 - m;
+    for (int n = 0; n < DevConst.PixelPerRow; n++) {
+      int32_t tgtT = (int32_t)rawTop[m][n] << 8;
+      int32_t curT = eloffset_q8[m][n];
+      int32_t dT = tgtT - curT;
+      int32_t st = (dT >= 0) ? ((dT * num + den / 2) / den) : -(((-dT) * num + den / 2) / den);
+      int32_t qT = curT + st;
+      if (qT < 0) qT = 0;
+      if (qT > (65535 << 8)) qT = 65535 << 8;
+      eloffset_q8[m][n] = qT;
+      int32_t iT = (qT + 128) >> 8;
+      if (iT < 0) iT = 0;
+      if (iT > 65535) iT = 65535;
+      eloffset[m][n] = (uint16_t)iT;
+
+      int32_t tgtB = (int32_t)rawBot[m][n] << 8;
+      int32_t curB = eloffset_q8[rowB][n];
+      int32_t dB = tgtB - curB;
+      int32_t sb = (dB >= 0) ? ((dB * num + den / 2) / den) : -(((-dB) * num + den / 2) / den);
+      int32_t qB = curB + sb;
+      if (qB < 0) qB = 0;
+      if (qB > (65535 << 8)) qB = 65535 << 8;
+      eloffset_q8[rowB][n] = qB;
+      int32_t iB = (qB + 128) >> 8;
+      if (iB < 0) iB = 0;
+      if (iB > 65535) iB = 65535;
+      eloffset[rowB][n] = (uint16_t)iB;
     }
   }
 }
@@ -419,7 +498,7 @@ void apply_blind_offsets(){
 //   top:    block i -> rows m + i*4
 //   bottom: block i (slots 9-i) -> rows 31 - m - i*4
 // ---------------------------------------------------------------------------
-void sort_data_channel(bool is_vdd){
+bool sort_data_channel(bool is_vdd){
   for (int m = 0; m < DevConst.RowPerBlock; m++) {
     for (int n = 0; n < DevConst.PixelPerRow; n++) {
       uint16_t pos = (uint16_t)(2 * n + DevConst.DataPos + m * 2 * DevConst.PixelPerRow);
@@ -433,24 +512,49 @@ void sort_data_channel(bool is_vdd){
     }
   }
 
-  // 8 个半区的 PTAT 或 VDD 特殊字求平均
-  uint32_t sum = 0;
+  // ---- 8 个半区的 PTAT / VDD 特殊字：合法性校验 + 平均 ----
+  // v6.5：拒绝 0 / 0xFFFF 异常字、离散度过大、相对历史趋势跳变过大的采样；
+  //       未填满 10 个样本窗口时使用已有样本的平均值（不再用最新单次采样造成开机跳变）
   int off = is_vdd ? DevConst.VDDPos : DevConst.PTATPos;
+  uint16_t sp[8];
   for (int i = 0; i < DevConst.NumberOfBlocks; i++) {
-    sum += drv_be16(&RAMoutput[i][off]);
-    sum += drv_be16(&RAMoutput[2 * DevConst.NumberOfBlocks - i + 1][off]);
+    sp[i] = drv_be16(&RAMoutput[i][off]);
+    sp[DevConst.NumberOfBlocks + i] = drv_be16(&RAMoutput[2 * DevConst.NumberOfBlocks - i + 1][off]);
   }
-  uint16_t avg = (uint16_t)(sum / (uint32_t)(2 * DevConst.NumberOfBlocks));
+  bool ok = true;
+  uint32_t sum = 0;
+  uint16_t mn = 0xFFFF, mx = 0;
+  for (int i = 0; i < 8; i++) {
+    if (sp[i] == 0 || sp[i] == 0xFFFF) ok = false;
+    if (sp[i] < mn) mn = sp[i];
+    if (sp[i] > mx) mx = sp[i];
+    sum += sp[i];
+  }
+  uint16_t avg = (uint16_t)((sum + 4u) / 8u);
+  // 同一帧 8 个特殊字离散度检查（允许 <= max(64, mean/16)）
+  uint32_t dispLim = (uint32_t)avg >> 4;
+  if (dispLim < 64) dispLim = 64;
+  if ((uint32_t)(mx - mn) > dispLim) ok = false;
+  // 相对历史趋势的异常跳变检查（已有历史时）
+  uint16_t hist = is_vdd ? vdd_av_uint16 : ptat_av_uint16;
+  bool haveHist = is_vdd ? have_vdd : have_ptat;
+  if (ok && haveHist) {
+    uint16_t diff = (avg > hist) ? (uint16_t)(avg - hist) : (uint16_t)(hist - avg);
+    uint32_t jumpLim = (uint32_t)hist >> 3; // 12.5%
+    if (jumpLim < 256) jumpLim = 256;
+    if ((uint32_t)diff > jumpLim) ok = false;
+  }
+  if (!ok) return false;
 
   if (!is_vdd) {
     ptat_buffer[ptat_i++] = avg;
     if (ptat_i == PTAT_BUFFER_SIZE) { use_ptat_buffer = 1; ptat_i = 0; }
-    if (use_ptat_buffer) {
-      uint32_t s = 0;
-      for (int i = 0; i < PTAT_BUFFER_SIZE; i++) s += ptat_buffer[i];
-      avg = (uint16_t)(s / PTAT_BUFFER_SIZE);
-    }
-    ptat_av_uint16 = avg;
+    int n = use_ptat_buffer ? PTAT_BUFFER_SIZE : (int)ptat_i;
+    if (n < 1) n = 1;
+    uint32_t s = 0;
+    for (int i = 0; i < n; i++) s += ptat_buffer[i];
+    uint16_t smooth = (uint16_t)((s + (uint32_t)n / 2u) / (uint32_t)n);
+    ptat_av_uint16 = smooth;
     diag_ptat = ptat_av_uint16;
     Ta_calc_tmp = (float)ptat_av_uint16 * ptatgr_float + ptatoff_float;
     if (Ta_calc_tmp < 0.0f) Ta_calc_tmp = 0.0f;
@@ -461,15 +565,16 @@ void sort_data_channel(bool is_vdd){
   } else {
     vdd_buffer[vdd_i++] = avg;
     if (vdd_i == VDD_BUFFER_SIZE) { use_vdd_buffer = 1; vdd_i = 0; }
-    if (use_vdd_buffer) {
-      uint32_t s = 0;
-      for (int i = 0; i < VDD_BUFFER_SIZE; i++) s += vdd_buffer[i];
-      avg = (uint16_t)(s / VDD_BUFFER_SIZE);
-    }
-    vdd_av_uint16 = avg;
+    int n = use_vdd_buffer ? VDD_BUFFER_SIZE : (int)vdd_i;
+    if (n < 1) n = 1;
+    uint32_t s = 0;
+    for (int i = 0; i < n; i++) s += vdd_buffer[i];
+    uint16_t smooth = (uint16_t)((s + (uint32_t)n / 2u) / (uint32_t)n);
+    vdd_av_uint16 = smooth;
     diag_vdd = vdd_av_uint16;
     have_vdd = true;
   }
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -511,9 +616,11 @@ inline int32_t temp_lut_eval(int64_t ad16, int col, int dt, bool* out_invalid){
   int32_t t10 = (int32_t)TempTable[row + 1][col];
   int32_t t11 = (int32_t)TempTable[row + 1][col + 1];
   if (t00 == 0 || t01 == 0 || t10 == 0 || t11 == 0) invalid = true; // LUT 边缘无效零节点
-  int64_t top = (int64_t)t00 * (100 - dt) + (int64_t)t01 * dt;
-  int64_t bot = (int64_t)t10 * (100 - dt) + (int64_t)t11 * dt;
-  int64_t q8 = (top * (1024 - f) + bot * f + 200) / 400 + (int64_t)globaloff * 256;
+  // v6.4: 32 位无符号求值（TempTable 最大 20130 -> top*(1024-f)+bot*f <= 20130*100*1024 < 2^32）
+  uint32_t top = (uint32_t)t00 * (uint32_t)(100 - dt) + (uint32_t)t01 * (uint32_t)dt;
+  uint32_t bot = (uint32_t)t10 * (uint32_t)(100 - dt) + (uint32_t)t11 * (uint32_t)dt;
+  uint32_t q8u = (top * (uint32_t)(1024 - f) + bot * (uint32_t)f + 200u) / 400u;
+  int64_t q8 = (int64_t)q8u + (int64_t)globaloff * 256;
   if (q8 < 0) q8 = 0;
   if (q8 > 0x3FFFFFFF) q8 = 0x3FFFFFFF;
   if (out_invalid) *out_invalid = invalid;
@@ -554,30 +661,76 @@ void calculate_pixel_temp_into_frame(ThermalFrame* fr){
   int32_t vdd_ref = vdd_ref_calc(ptat_av_uint16, vddth1, vddth2, ptatth1, ptatth2);
   int32_t dv = (int32_t)vdd_av_uint16 - (int32_t)vddth1 - vdd_ref;
   // 8x32 预计算：VDD 梯度和电偏置只与 (row&3)+ (row>=16?4:0) 组合有关
+  // v6.4: 除数为 2 的幂（vddscgrad/vddscoff 已校验 <=30），用符号-幅值移位精确替代
+  //       int64 除法（保留 int64 乘法，避免每帧 256 次 64 位除法辅助调用）
   int32_t vddCorr[ROW_PER_BLOCK * 2][PIXEL_PER_ROW];
   for (int r = 0; r < ROW_PER_BLOCK * 2; r++) {
     for (int n = 0; n < PIXEL_PER_ROW; n++) {
-      int64_t gradTerm = ((int64_t)(int32_t)vddcompgrad[r][n] * (int64_t)ptat_av_uint16) / (int64_t)vddscgrad_div
-                       + (int64_t)(int32_t)vddcompoff[r][n];
-      vddCorr[r][n] = (int32_t)((gradTerm * (int64_t)dv) / (int64_t)vddscoff_div);
+      int32_t prod = (int32_t)vddcompgrad[r][n] * (int32_t)ptat_av_uint16; // int16*uint16 必在 int32 内
+      int32_t qg = (prod >= 0) ? (prod >> vddscgrad) : -(((-prod) >> vddscgrad));
+      int64_t gradTerm = (int64_t)qg + (int64_t)(int32_t)vddcompoff[r][n];
+      int64_t num = gradTerm * (int64_t)dv;
+      int32_t qv = (num >= 0) ? (int32_t)(num >> vddscoff) : -(int32_t)((-num) >> vddscoff);
+      vddCorr[r][n] = qv;
     }
   }
 
+  const int32_t gdiv = (int32_t)gradscale_div;
   for (int m = 0; m < PIXEL_PER_COLUMN; m++) {
     int row8 = (m & 3) + (m >= 16 ? 4 : 0);
     for (int n = 0; n < PIXEL_PER_ROW; n++) {
       int64_t signal = (int64_t)data_pixel[m][n];
-      // 热漂移 + 热偏置
-      signal -= ((int64_t)(int32_t)thgrad[m][n] * (int64_t)ptat_av_uint16) / (int64_t)gradscale_div;
+      // 热漂移 + 热偏置：int16*ptat 的乘积必在 int32 范围内，与原 64 位除法逐位一致
+      int32_t th = ((int32_t)thgrad[m][n] * (int32_t)ptat_av_uint16) / gdiv;
+      signal -= (int64_t)th;
       signal -= (int64_t)(int32_t)thoffset[m][n];
       // 电偏置
       signal -= (int64_t)eloffset[row8][n];
       // VDD 补偿
       signal -= (int64_t)vddCorr[row8][n];
 
-      // 灵敏度归一化 + 表偏移（Q4 坐标，64 位中间变量）
-      int64_t num = signal * (int64_t)16 * (int64_t)PCSCALEVAL;
-      int64_t ad16 = num / (int64_t)pixc_static[m * PIXEL_PER_ROW + n] + (int64_t)TABLEOFFSET * 16;
+      // 灵敏度归一化 + 表偏移（Q4 坐标）：
+      // 常规范围走 32 位精确分解（每像元 1 次 32 位硬件除法，与 64 位公式逐位相同），
+      // 超出安全范围回退 64 位公式（不额外占用 12KB RAM 预计算表）
+      int idx = m * PIXEL_PER_ROW + n;
+      uint32_t pc = pixc_static[idx];
+      int64_t ad16;
+      bool done32 = false;
+      if (signal >= -2000000000LL && signal <= 2000000000LL && pc != 0) {
+        const uint32_t K = (uint32_t)16u * (uint32_t)PCSCALEVAL; // 1,600,000,000
+        uint32_t aa = K / pc;              // 32 位硬件除法
+        uint32_t rr_u = K - aa * pc;       // K % pc
+        int32_t rr = (int32_t)rr_u;
+        if (rr_u > (pc >> 1)) { aa += 1; rr = (int32_t)(rr_u - pc); } // 平衡余数 |rr| <= pc/2
+        int32_t sig = (int32_t)signal;
+        uint32_t mag = (uint32_t)(sig < 0 ? -sig : sig);
+        uint32_t ar = (uint32_t)(rr < 0 ? -rr : rr);
+        // 安全条件：mag*(aa+1) <= INT32_MAX 且 mag*|rr| <= UINT32_MAX
+        if (mag <= (uint32_t)0x7FFFFFFF / (aa + 1u) &&
+            (ar == 0 || mag <= (uint32_t)0xFFFFFFFFu / ar)) {
+          // 按 |signal| 做无符号分解（与 C 截断方向一致）：
+          //   rr>=0: floor(mag*K/pc) = mag*aa + floor(mag*rr/pc)
+          //   rr<0 : floor(mag*K/pc) = mag*aa - ceil(mag*|rr|/pc)
+          uint32_t qmag = mag * aa;
+          if (ar != 0 && mag != 0) {
+            uint32_t prod = mag * ar; // 无符号 32 位乘积（上面已保证不溢出）
+            uint32_t u = prod / pc;
+            if (rr > 0) {
+              qmag += u;
+            } else {
+              if (prod - u * pc != 0) u++; // ceil
+              qmag -= u;
+            }
+          }
+          int32_t q = (sig < 0) ? -(int32_t)qmag : (int32_t)qmag;
+          ad16 = (int64_t)q + (int64_t)TABLEOFFSET * 16;
+          done32 = true;
+        }
+      }
+      if (!done32) {
+        int64_t num = signal * 16 * (int64_t)PCSCALEVAL;
+        ad16 = num / (int64_t)pc + (int64_t)TABLEOFFSET * 16;
+      }
 
       bool invalid = false;
       int32_t q8 = temp_lut_eval(ad16, col, dt, &invalid);
@@ -681,14 +834,16 @@ void compute_stats(ThermalFrame* fr){
 // ---------------------------------------------------------------------------
 // 错误处理与发布
 // ---------------------------------------------------------------------------
-bool publish_current_frame(){
-  uint32_t now = millis();
+bool publish_current_frame(uint32_t sample_ms){
+  // v6.5: 使用真实采样时刻（最后一块读完时）而不是计算完成后的发布时间
+  uint32_t now = sample_ms;
   ThermalFrame* latest = nullptr;
   frame_bus_publish(now, &latest);
   if (!latest) return false;
   diag_clipped = latest->clipped;
   diag_frame_valid = frame_hta_valid(latest);
   diag_status = statusreg;
+  acq_err_consec = 0;   // v6.5: 完整帧发布成功才清零“连续错误”计数（累计错误见 diag_read_err）
 
   static uint32_t last_pub_ms = 0;
   static bool have_last = false;
@@ -760,8 +915,17 @@ bool issue_conversion(bool blind, uint8_t block){
   acq_timeout_us = (tmo > 0x7FFFFFFFULL) ? 0x7FFFFFFFUL : (uint32_t)tmo;
   acq_t_start = micros();
   acq_t_poll = acq_t_start - 500u; // 等待阶段结束后立即进行第一次状态读取
+  // 每幅完整图像（PTAT 或 VDD）第一块开始时记录帧起始时间，用于整帧最大采集跨度检查
+  if (!blind && (block & 3) == 0) acq_frame_t0 = acq_t_start;
   acq_state = ACQ_WAIT;
   return true;
+}
+
+// 整帧最大允许采集跨度：4 个块转换 + 1 个转换余量 + 200ms（超过则整幅帧丢弃）
+uint32_t acq_frame_max_span_us(){
+  uint64_t span = 5ULL * (uint64_t)sensor_conv_us() + 200000ULL;
+  if (span > 0x7FFFFFFFULL) span = 0x7FFFFFFFULL;
+  return (uint32_t)span;
 }
 
 // 必须在写入首个 TRIM 之后调用：重置状态并从首次真实 BLIND 转换开始
@@ -775,6 +939,10 @@ void sensor_start_acquisition(){
   ptat_i = 0; use_ptat_buffer = 0;
   vdd_i = 0; use_vdd_buffer = 0;
   memset(eloffset, 0, sizeof(eloffset));
+  memset(eloffset_q8, 0, sizeof(eloffset_q8));
+  eloffset_inited = false;
+  blind_conv_count = 0;   // 电偏置滤波从首次 BLIND 重新计数
+  diag_blind_alpha = 0;
   memset(ptat_buffer, 0, sizeof(ptat_buffer));
   memset(vdd_buffer, 0, sizeof(vdd_buffer));
   acq_err_consec = 0; acq_need_trim = false;
@@ -838,13 +1006,13 @@ bool sensor_loop(){
     statusreg = st;
     diag_status = st;
 
-    if ((st & 0x01) == 0) { // EOC 未置位
-      if ((uint32_t)(now - acq_t_start) > acq_timeout_us) {
-        acq_error(3);
-        return false;
-      }
+    // v6.5: 无论 EOC 是否已置位，先检查本次转换是否超过截止时间
+    //（CPU 被串口/其它操作阻塞后重新读取时 EOC 已完成，也不能把跨越大半秒的旧样本当新帧）
+    if ((uint32_t)(now - acq_t_start) > acq_timeout_us) {
+      acq_error(3);
       return false;
     }
+    if ((st & 0x01) == 0) return false; // EOC 未置位：继续轮询
 
     // EOC 已置位：校验状态位 bit1(BLIND) / bit2(VDD) / bit4-5(Block)
     uint8_t expect = cur_blind ? 0x02 : (uint8_t)(((cur_block & 3) << 4) | (cur_vdd ? 0x04 : 0));
@@ -867,6 +1035,7 @@ bool sensor_loop(){
       acq_error(6);
       return false;
     }
+    // 一次完整的块转换/读取成功（连续错误计数只在完整帧发布成功时清零，见 publish_current_frame）
 
     // ---- BLIND 转换完成 ----
     if (cur_blind) {
@@ -885,6 +1054,18 @@ bool sensor_loop(){
 
     // ---- block 3 读完：一幅完整图像（PTAT 或 VDD）结束 ----
     bool finished_vdd = cur_vdd;
+    uint32_t sample_ms = millis(); // v6.5: 真实采样完成时刻（最后一块读完）
+    // 整帧最大采集跨度检查：跨度过大（CPU 阻塞/总线异常恢复）直接丢弃整幅帧
+    if ((uint32_t)(micros() - acq_frame_t0) > acq_frame_max_span_us()) {
+      acq_error(9);
+      return false;
+    }
+    // 特殊字合法性校验 + 整理到 data_pixel（失败则作为采集错误重试，不更新 PTAT/VDD）
+    bool sortOk = sort_data_channel(finished_vdd);
+    if (!sortOk) {
+      acq_error(finished_vdd ? 8 : 7);
+      return false;
+    }
     images_done++;
     bool next_blind = ((images_done % READ_ELOFFSET_EVERYX) == 0);
     img_vdd = !finished_vdd;   // 后续正常图像类型交替
@@ -900,7 +1081,6 @@ bool sensor_loop(){
 
     // ---- 计算当前完整图像 ----
     uint32_t t0 = micros();
-    sort_data_channel(finished_vdd);
     bool published = false;
     if (have_ptat && have_vdd) {
       ThermalFrame* fr = frame_bus_writing();
@@ -908,7 +1088,7 @@ bool sensor_loop(){
       repair_dead_pixels(fr);
       compute_stats(fr);
       fr->reserved = 0;
-      published = publish_current_frame();
+      published = publish_current_frame(sample_ms);
     }
     diag_calc_us = (uint32_t)(micros() - t0);
     return published;

@@ -59,7 +59,7 @@ void setup() {
     if (read_eeprom_checked()) break;
     diag_cal_err++;
     diag_boot_retry_kind = 1;
-    diag_boot_retry = diag_cal_err;
+    diag_boot_retry = (uint8_t)(diag_cal_err > 255 ? 255 : diag_cal_err);
     delay(200);
   }
   diag_sensor_id = id;
@@ -80,7 +80,7 @@ void setup() {
     if (ok) break;
     diag_trim_err++;
     diag_boot_retry_kind = 2;
-    diag_boot_retry = diag_trim_err;
+    diag_boot_retry = (uint8_t)(diag_trim_err > 255 ? 255 : diag_trim_err);
     delay(100);
   }
   diag_boot_retry_kind = 0; diag_boot_retry = 0;
@@ -98,9 +98,12 @@ void setup() {
       if ((uint32_t)(millis() - tWarm) > 20000UL) break; // 传感器异常不永久卡启动
     }
   }
-  prob_status = PROB_READY;
+  // v6.5: 预热 20s 超时仍未有足够有效帧 -> 明确的传感器降级状态（不假装 READY）
+  bool warmOk = (diag_boot_warm >= BOOT_WARM_FRAMES);
+  diag_sensor_degraded = !warmOk;
+  prob_status = warmOk ? PROB_READY : PROB_DEGRADED;
   diag_boot_ms_ready = millis() - diag_boot_t0;
-  diag_boot_stage = 7;
+  diag_boot_stage = warmOk ? 7 : 8;   // 7=READY 8=预热超时降级（继续后台重试采集）
   flag_sensor_ok = 1;
 }
 

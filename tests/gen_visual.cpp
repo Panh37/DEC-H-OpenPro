@@ -1,4 +1,4 @@
-// 用 v6.3 实际视觉算法生成合成温度场对比图（输出 24bit BMP）
+// 用 v6.5 实际视觉算法生成合成温度场对比图（输出 24bit BMP）
 #define HOST_SIM
 #include "comm_bus.h"
 #include "thermal_algo.h"
@@ -79,7 +79,7 @@ int main(){
     }
     bmp_write("compare_modes.bmp", 480, 480, grid);
 
-    // 插值对比：基于 AUTO 模式的 Q12 场，输出 NEAREST / BICUBIC / EDGE+
+    // 插值对比：基于 AUTO 模式的 Q12 场，输出 NEAREST / BICUBIC / EDGE+ / EDGE PRO
     algo_reset();
     ThermalFrame f; memset(&f, 0, sizeof(f)); f.calibrated = 1;
     for (int fr = 0; fr < 60; fr++) {
@@ -95,15 +95,15 @@ int main(){
 
         algo_process_frame(&f, ALGO_MODE_AUTO, true);
     }
-    uint8_t* grid2 = (uint8_t*)calloc(720 * 240 * 3, 1);
-    for (int mode = 0; mode < 3; mode++) {
+    uint8_t* grid2 = (uint8_t*)calloc(960 * 240 * 3, 1);
+    for (int mode = 0; mode < 4; mode++) {
         algo_resample_into(g_q12, mode, kTurbo, img);
         for (int i = 0; i < 240 * 240; i++) rgb565_to_rgb(img[i], pbuf[mode] + i * 3);
         for (int y = 0; y < 240; y++)
-            memcpy(grid2 + (y * 720 + mode * 240) * 3, pbuf[mode] + y * 240 * 3, 240 * 3);
+            memcpy(grid2 + (y * 960 + mode * 240) * 3, pbuf[mode] + y * 240 * 3, 240 * 3);
     }
-    bmp_write("compare_interp.bmp", 720, 240, grid2);
+    bmp_write("compare_interp.bmp", 960, 240, grid2);
     free(grid); free(grid2);
-    printf("wrote compare_modes.bmp (STD/AUTO/SMOOTH/HDR) and compare_interp.bmp (NEAREST/BICUBIC/EDGE+)\n");
+    printf("wrote compare_modes.bmp (STD/AUTO/SMOOTH/HDR) and compare_interp.bmp (NEAREST/BICUBIC/EDGE+/EDGE PRO)\n");
     return 0;
 }

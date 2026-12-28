@@ -14,10 +14,10 @@ void func_button_pushed(){
     ui_request_redraw(UI_REDRAW_FULL);
 }
 
-// 拍摄键长按：NEAREST -> BICUBIC -> EDGE+ 循环
+// 拍摄键长按：NEAREST -> BICUBIC -> EDGE+ -> EDGE PRO 循环
 void func_button_long_pushed(){
     interp_mode++;
-    if (interp_mode > 2) interp_mode = 0;
+    if (interp_mode > 3) interp_mode = 0;
     ui_request_redraw(UI_REDRAW_RENDER);
     osd_show(interp_mode_name(interp_mode), 0x07FF);
 }

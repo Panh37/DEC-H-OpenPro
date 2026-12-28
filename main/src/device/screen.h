@@ -238,8 +238,13 @@ void boot_log_part1(){
       boot_draw_line(idx, buf, c_white, c_white, 0);
       delay(25);
    }
-   snprintf(buf, sizeof(buf), "> HTPA READY @%lums OK", (unsigned long)diag_boot_ms_ready);
-   boot_type_line(idx, buf, c_white, c_green, 2, 1);
+   if (diag_boot_stage == 8) {
+      snprintf(buf, sizeof(buf), "> HTPA DEGRADED @%lums", (unsigned long)diag_boot_ms_ready);
+      boot_type_line(idx, buf, c_white, c_red, 2, 1);
+   } else {
+      snprintf(buf, sizeof(buf), "> HTPA READY @%lums OK", (unsigned long)diag_boot_ms_ready);
+      boot_type_line(idx, buf, c_white, c_green, 2, 1);
+   }
    idx++;
 
    boot_line_idx = idx;
@@ -279,11 +284,12 @@ void boot_log_part2(){
    snprintf(buf, sizeof(buf), "> BAT %.2fV %d%%", bat_v, (int)vbat_percent);
    boot_type_line(idx++, buf, c_white, c_white, 0, 1);
 
-   snprintf(buf, sizeof(buf), "> STARTUP %lu MS READY", (unsigned long)diag_boot_ms_ready);
-   boot_type_line(idx++, buf, c_white, c_white, 0, 1);
+   snprintf(buf, sizeof(buf), "> STARTUP %lu MS %s", (unsigned long)diag_boot_ms_ready,
+            (diag_boot_stage == 8) ? "DEGRADED" : "READY");
+   boot_type_line(idx++, buf, diag_boot_stage == 8 ? c_yellow : c_white, c_white, 0, 1);
 
-   snprintf(buf, sizeof(buf), "> CAL ERR %u TRIM ERR %u READ ERR %u",
-            (unsigned)diag_cal_err, (unsigned)diag_trim_err, (unsigned)diag_read_err);
+   snprintf(buf, sizeof(buf), "> CAL ERR %lu TRIM ERR %lu READ ERR %lu",
+            (unsigned long)diag_cal_err, (unsigned long)diag_trim_err, (unsigned long)diag_read_err);
    boot_type_line(idx++, buf, c_white, c_white, 0, 1);
 
    snprintf(buf, sizeof(buf), "> BUILD %s %s", __DATE__, __TIME__);

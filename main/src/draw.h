@@ -298,6 +298,16 @@ static void draw_hints(bool stale, bool tempOk){
       const char* msg = (viewFrame->calReason & 2) ? "OUT OF RANGE" : "IMAGE ONLY";
       draw_centered_hint(msg, IMG_Y + VIEW_H - 18, 0xFFE0, 2);
    }
+   // 真正超量程/不可信像元：画面用可信邻域仅显示修复，但保留明确的饱和/无效提示
+   if (!stale && viewFrame && viewFrame->seq != 0 && viewFrame->calibrated && viewFrame->clipped > 0) {
+      char cb[20];
+      snprintf(cb, sizeof(cb), "CLIP %u", (unsigned)viewFrame->clipped);
+      tft.setTextSize(1);
+      tft.setTextColor(0xFD20, TFT_BLACK, true);
+      tft.setCursor(IMG_X + 2, IMG_Y + VIEW_H - 9);
+      tft.printf("%s", cb);
+      tft.setTextColor(TFT_WHITE, TFT_BLACK, true);
+   }
    (void)tempOk;
 }
 
