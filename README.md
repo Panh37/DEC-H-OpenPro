@@ -1,0 +1,3 @@
+# DEC-H OpenPro
+
+Initializing repository...
