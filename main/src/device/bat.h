@@ -6,16 +6,11 @@
 #define BAT_ADC  26
 float bat_v = 0.;
 
-void bat_init(){
-    pinMode(BAT_ADC, INPUT);
-}
-
-// 将任意范围的浮点数映射到指定范围的整数
 inline int map_float_to_int(float value, float in_min, float in_max, int out_min, int out_max) {
     return (int)((value - in_min) * (out_max - out_min) / (in_max - in_min) + out_min);
 }
 
-// 将3.55到4.2的浮点数映射到0-100的整形
+// 将 3.55V ~ 4.2V 映射到 0 ~ 100%
 inline int map_voltage_to_percentage(float voltage) {
     return map_float_to_int(voltage, 3.55, 4.2, 0, 100);
 }
@@ -27,26 +22,28 @@ void v_to_percent(float voltage){
     vbat_percent = (uint8_t)pct;
 }
 
+// 立即采样一次（保留原硬件 ADC 分压比例 300K/680K 与百分比换算）
+void bat_measure_now(){
+    static const float r1 = 300., r2 = 680.;
+    static const float coef = (r1 + r2) / r2;
+    int adc_value = analogRead(BAT_ADC);
+    bat_v = (float)adc_value / 1024. * 3.3 * coef;
+    v_to_percent(bat_v);
+}
+
+void bat_init(){
+    pinMode(BAT_ADC, INPUT);
+    bat_measure_now();   // v6.3: 启动后立即得到真实电压，不再等 5 秒
+}
 
 void bat_loop(){
     diag_stage = 63;
-    static int adc_value = analogRead(BAT_ADC);
     static unsigned long lastMillis = 0;
     static const long xWait = 5000;
-
-    static float r1 = 300.;
-    static float r2 = 680.;
-    static float coef = (r1+r2) / r2;
-    static char c_batv[6];  // 电池电压字符串
-    
-    if(millis() - lastMillis >= xWait){
-      adc_value = analogRead(BAT_ADC);
-      bat_v = (float)adc_value / 1024. * 3.3 * coef;
-      sprintf(c_batv, "%.2fv", bat_v);
-      v_to_percent(bat_v);
-      lastMillis = millis();
+    if (millis() - lastMillis >= xWait) {
+        bat_measure_now();
+        lastMillis = millis();
     }
 }
-
 
 #endif

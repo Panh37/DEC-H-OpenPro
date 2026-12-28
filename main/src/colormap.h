@@ -205,7 +205,6 @@ uint16_t greys[180] PROGMEM = {  // 黑热
 
 // 根据索引从程序存储器中复制数据到静态数组
 void load_colormap(uint8_t index) {
-    cmap_loading_lock = true;
     if (index == COLORMAP_CLASSIC) {
         memcpy_P(colormap, classic, sizeof(colormap));
     }else if (index == COLORMAP_VIRIDIS) {
@@ -227,7 +226,6 @@ void load_colormap(uint8_t index) {
     }else{
         memcpy_P(colormap, classic, sizeof(colormap));
     }
-    cmap_loading_lock = false;
 }
 
 void next_cmap(){

@@ -1,7 +1,7 @@
 /*** PROGRAMM INFO***************************************************************************************
   source code for HTPAd RP2040 driver
   name:           RP2040_HTPAd_32x32
-  version/date:   2.2-rp2040branch / 01 Jan 2025
+  version/date:   2.2-rp2040branch / 01 Jan 2025 (v6.3 measurement-chain rewrite)
   programmer:     Umeko (umeko@stu.xmu.edu.cn)
 *********************************************************************************************************/
 #ifndef HEIMANN_DRIVER_HPP
@@ -12,60 +12,32 @@
   version/date:   2.2 / 20 Dec 2022
   programmer:     Heimann Sensor GmbH / written by Dennis Pauer (pauer@heimannsensor.com)
 *********************************************************************************************************/
+// ============================================================================
+// v6.3 真实测温链（只读传感器/EEPROM，不写传感器 EEPROM、不写 Flash）：
+//   原始数据 -> 原厂 EEPROM 参数补偿(热漂移/电偏置/VDD/PixC) -> 温度 LUT(Q4->Q8)
+//   -> Q8 坏点修复 -> MAX/MIN/AVG 统计 -> 发布完整 ThermalFrame（三缓冲）
+// 采集改为非阻塞状态机：BLIND 首次校准 -> PTAT -> VDD -> 交替；每 10 幅图像
+// 额外 BLIND；EOC 轮询带超时；读完最后一块先启动下一次转换再计算当前帧。
+// ============================================================================
 
-
-
-/*** MODES **********************************************************************************************
-  The source code includes three ways to interact with the sensor:
-  - via WIFI you can stream thermal images in our GUI (#define WIFIMODE)
-  - via the SERIAL monitor you can observe the sensor data as text output (#define SERIALMODE)
-  - via ACCESSPOINT the ESP32 creates the wifi network. You have to connect your computer to this network
-    to stream thermal images in the GUI (#define ACCESSPOINT)
-  Both modes are contain in the same code and you can activate one or both by activate the matching define.
-*********************************************************************************************************/
-//#define WIFIMODE
-
-// #define ACCESSPOINT // automatically diablead if WIFIMODE is active
 #include <Arduino.h>
-
-/*** NETWORK INFORMATION ********************************************************************************
-  If you want to use the WIFI function, you have to change ssid and pass.
-*********************************************************************************************************/
-// #include "../my_wire/Wire.h"
-// #define USE_SDK
-
-#ifdef USE_SDK
-#include "pico/stdlib.h"
-#include "hardware/i2c.h"
+#include <math.h>
+#ifdef HOST_SIM
+#include "wire.h"          // 主机测试桩（tests/stubs/wire.h）
 #else
-// #include <Wire.h>
 #include "../wire.h"
 #endif
-
 #include "def.h"
-#include "../software_timer.h"
-#include "../shared_val.h"
+#include "../comm_bus.h"
 
 #define I2C_BUFFER_LENGTH 300
 #define MLX_VDD  11
 #define MLX_SDA  12
 #define MLX_SCL  13
-//-----------------------------------------
-// WIFI
-// int status = WL_IDLE_STATUS;
-// int keyIndex = 0;
-// unsigned int localPort = 30444;
-// char packetBuffer[256];
-// char  ReplyBuffer[] = "acknowledged";
-// uint8_t mac[6];
-// uint8_t ip_partner[4];
-// uint8_t device_bind;
-// signed short WIFIstrength;
-// WiFiUDP udp;
-// unsigned char wifi_on = 0;
-//-----------------------------------------
 
-// STRUCT WITH ALL SENSOR CHARACTERISTICS
+// ---------------------------------------------------------------------------
+// 原厂特性结构（保持不变）
+// ---------------------------------------------------------------------------
 struct characteristics {
   unsigned short NumberOfPixel;
   unsigned char NumberOfBlocks;
@@ -102,1649 +74,846 @@ characteristics DevConst = {
   DATA_POS,
 };
 
-//-----------------------------------------
-// EEPROM DATA
-unsigned char mbit_calib, bias_calib, clk_calib, bpa_calib, pu_calib, mbit_user, bias_user, clk_user, bpa_user, pu_user;
+// ---------------------------------------------------------------------------
+// EEPROM 数据
+// ---------------------------------------------------------------------------
+unsigned char mbit_calib, bias_calib, clk_calib, bpa_calib, pu_calib;
+unsigned char mbit_user, bias_user, clk_user, bpa_user, pu_user;
 unsigned char nrofdefpix, gradscale, vddscgrad, vddscoff, epsilon, lastepsilon, arraytype;
 unsigned char deadpixmask[ALLOWED_DEADPIX];
 signed char globaloff;
 signed short thgrad[PIXEL_PER_COLUMN][PIXEL_PER_ROW];
 unsigned short tablenumber, vddth1, vddth2, ptatth1, ptatth2, ptatgr, globalgain;
-unsigned short deadpixadr[ALLOWED_DEADPIX * 2];
+unsigned short deadpixadr[ALLOWED_DEADPIX];
 signed short thoffset[PIXEL_PER_COLUMN][PIXEL_PER_ROW];
 signed short vddcompgrad[ROW_PER_BLOCK * 2][PIXEL_PER_ROW];
 signed short vddcompoff[ROW_PER_BLOCK * 2][PIXEL_PER_ROW];
-unsigned long id, ptatoff;
+uint32_t id;
+unsigned long ptatoff;
 float ptatgr_float, ptatoff_float, pixcmin, pixcmax, bw;
-unsigned long *pixc2_0; // start address of the allocated heap memory
-unsigned long *pixc2; // increasing address pointer
+uint32_t pixc_static[NUMBER_OF_PIXEL];        // v6.3: 静态 PixC（不再 malloc）
+uint32_t *pixc2_0 = pixc_static;
+uint32_t *pixc2 = pixc_static;
 
-//-----------------------------------------
-// SENSOR DATA
-unsigned short data_pixel[PIXEL_PER_COLUMN][PIXEL_PER_ROW];
-int32_t data_q8[PIXEL_PER_COLUMN][PIXEL_PER_ROW]; // v6.1: Q8 温度（0.1K*256），保留 0.1°C 以下小数
-unsigned short* data_pixel_flatten = (unsigned short*)data_pixel;
-unsigned char RAMoutput[2 * NUMBER_OF_BLOCKS + 2][BLOCK_LENGTH];
-bool flag_min_max_initaled = false;  // 需要重新计算极值的标志位
-uint8_t x_max, y_max, x_min, y_min;
-/*
-  RAMoutput is the place where the raw values are saved
-
-  example, order for 80x64:
-  RAMoutput[0][]... data from block 0 top
-  RAMoutput[1][]... data from block 1 top
-  RAMoutput[2][]... data from block 2 top
-  RAMoutput[3][]... data from block 3 top
-  RAMutput[4][]... electrical offset top
-  RAMoutput[5][]... electrical offset bottom
-  RAMoutput[6][]... data from block 3 bottom
-  RAMoutput[7][]... data from block 2 bottom
-  RAMoutput[8][]... data from block 1 bottom
-  RAMoutput[9][]... data from block 0 bottom
-
-*/
-unsigned short eloffset[ROW_PER_BLOCK * 2][PIXEL_PER_ROW];
-unsigned char statusreg;
-unsigned short Ta, ptat_av_uint16, vdd_av_uint16;
-
-
-// BUFFER for PTAT,VDD and elOffsets
-// PTAT:
+// ---------------------------------------------------------------------------
+// 传感器数据
+// ---------------------------------------------------------------------------
+unsigned short data_pixel[PIXEL_PER_COLUMN][PIXEL_PER_ROW];   // 原始 ADC 值
+unsigned char RAMoutput[2 * NUMBER_OF_BLOCKS + 2][BLOCK_LENGTH]; // 10 x 258
+unsigned short eloffset[ROW_PER_BLOCK * 2][PIXEL_PER_ROW];       // 8 x 32
 uint16_t ptat_buffer[PTAT_BUFFER_SIZE];
-uint16_t ptat_buffer_average;
-uint8_t use_ptat_buffer = 0;
-uint8_t ptat_i = 0;
-uint8_t PTATok = 0;
-// VDD:
 uint16_t vdd_buffer[VDD_BUFFER_SIZE];
-uint16_t vdd_buffer_average;
-uint8_t use_vdd_buffer = 0;
-uint8_t vdd_i = 0;
-// electrical offsets:
-uint8_t use_eloffsets_buffer = 0;
-uint8_t eloffsets_i = 0;
-uint8_t new_offsets = 1;
+uint8_t use_ptat_buffer = 0, ptat_i = 0;
+uint8_t use_vdd_buffer = 0, vdd_i = 0;
+uint16_t ptat_av_uint16 = 0, vdd_av_uint16 = 0, Ta = 0;
+uint8_t statusreg = 0;
 
-// PROGRAMM CONTROL
-bool switch_ptat_vdd = 0;
-unsigned char adr_offset = 0x00;
-unsigned char send_data = 0;
-unsigned short picnum = 0;
-unsigned char state = 0;
-unsigned char read_block_num = START_WITH_BLOCK; // start with electrical offset
-unsigned char read_eloffset_next_pic = 0;
-unsigned char gui_mode = 0;
-unsigned char wait_pic = 0;
-bool ReadingRoutineEnable = 1;
+uint32_t gradscale_div = 1, vddscgrad_div = 1, vddscoff_div = 1;
+float Ta_calc_tmp = 0;
 
-// OTHER
-uint32_t gradscale_div;
-uint32_t vddscgrad_div;
-uint32_t vddscoff_div;
-int vddcompgrad_n;
-int vddcompoff_n;
-unsigned long t1;
-unsigned char print_state = 0;
+// 版本兼容保留（旧变量名，避免其它文件引用时缺失）
+bool flag_min_max_initaled = false;
+uint8_t x_max = 0, y_max = 0, x_min = 0, y_min = 0;
 
+// ---------------------------------------------------------------------------
+// 采集状态机
+// ---------------------------------------------------------------------------
+enum {
+  ACQ_IDLE = 0,
+  ACQ_WAIT = 1,     // 等待转换时间 75%（最多 10ms）
+  ACQ_POLL = 2,     // 轮询 EOC、校验状态、读取上下半区
+  ACQ_RETRY = 3     // 错误退避后重试（必要时重写 TRIM）
+};
 
-unsigned NewDataAvailable = 1;
+bool     acq_ready = false;
+uint8_t  acq_state = ACQ_IDLE;
+bool     cur_blind = false;
+bool     cur_vdd = false;
+uint8_t  cur_block = 0;
+bool     img_vdd = false;           // 当前正常图像类型：false=PTAT, true=VDD
+bool     blind_pending = true;      // 下一次转换是否为 BLIND
+bool     have_ptat = false, have_vdd = false;
+uint16_t images_done = 0;           // 已完成的正常图像数
+uint32_t acq_conv_us = 0, acq_wait_us = 0, acq_timeout_us = 0;
+uint32_t acq_t_start = 0, acq_t_poll = 0, acq_retry_at = 0;
+uint8_t  acq_err_consec = 0;
+bool     acq_need_trim = false;
 
-unsigned short timert;
-char serial_input = 'm';
-
-
-// read new sensor data
-void ISR(void){
-  if (ReadingRoutineEnable) {
-    /*
-       HINT:
-       this interrupt service routine set a flag called NedDataAvailable.
-       This flag will be checked in the main loop. If this flag is set, the main loop will call
-       the function to read the new sensor data and reset this flag and the timer. I go that way
-       because the ESP32 cannot read I2C data directly in the ISR. If your µC can handle I2C in
-       an interrupt,please read the new sensor volatges direclty in the ISR.
-    */
-    NewDataAvailable = 1;
-  }
-  // Serial.println("ISR triggered");
+// ---------------------------------------------------------------------------
+// 基础小工具
+// ---------------------------------------------------------------------------
+static inline uint16_t drv_rd16(const uint8_t* p){ return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
+static inline uint16_t drv_be16(const uint8_t* p){ return (uint16_t)(((uint16_t)p[0] << 8) | p[1]); }
+static inline uint32_t drv_rd32(const uint8_t* p){
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
+static inline float drv_rdf(const uint8_t* p){ float f; memcpy(&f, p, 4); return f; }
+static inline int16_t drv_s16(const uint8_t* p){ return (int16_t)drv_rd16(p); }
 
-
-/********************************************************************
- ********************************************************************
-    - - - PART 2: HTPAd FUNCTIONS - - -
-    calcPixC()
-    calculate_pixel_temp()
-    pixel_masking()
-    readblockinterrupt()
-    read_eeprom()
-    read_EEPROM_byte( uint8_t addr)
-    read_sensor_register()
-    sort_data()
-    write_calibration_settings_to_sensor()
-    write_sensor_byte( unsigned char addr, unsigned char input)
- ********************************************************************
- ********************************************************************/
-
-/********************************************************************
-   Function:        void read_EEPROM_byte(unsigned int eeaddress )
-   Description:     read eeprom register as 8
-   Dependencies:    register address (address)
- *******************************************************************/
-byte read_EEPROM_byte(unsigned int address ) {
-  byte rdata = 0xFF;
-  Wire.beginTransmission(EEPROM_ADDRESS);
-  Wire.write((int)(address >> 8));   // MSB
-  Wire.write((int)(address & 0xFF)); // LSB
-  Wire.endTransmission();
-  Wire.requestFrom(EEPROM_ADDRESS, 1);
-  if (Wire.available())
-    rdata = Wire.read();
-  return rdata;
-}
-
-// 连续块读取 EEPROM（顺序读，每段最多 128 字节），用于快速读校准数据
-void read_EEPROM_block(uint16_t addr, uint8_t* buf, uint16_t len) {
+// ---------------------------------------------------------------------------
+// EEPROM 连续块读取：任意短读/NAK 直接失败（不再返回残留数据）
+// ---------------------------------------------------------------------------
+bool read_EEPROM_block(uint16_t addr, uint8_t* buf, uint16_t len){
   uint16_t done = 0;
   uint8_t chunk[128];
   while (done < len) {
     uint16_t n = len - done;
     if (n > sizeof(chunk)) n = sizeof(chunk);
     Wire.beginTransmission(EEPROM_ADDRESS);
-    Wire.write((int)((addr + done) >> 8));
-    Wire.write((int)((addr + done) & 0xFF));
-    if (Wire.endTransmission(false) != 0) { // 重复起始，保持总线控制
-      for (uint16_t i = 0; i < n; i++) buf[done + i] = 0xFF;
-      done += n;
-      continue;
+    Wire.write((uint8_t)((addr + done) >> 8));
+    Wire.write((uint8_t)((addr + done) & 0xFF));
+    if (Wire.endTransmission(false) != 0) return false;
+    uint16_t got = (uint16_t)Wire.requestFrom((uint8_t)EEPROM_ADDRESS, (size_t)n);
+    if (got != n) {
+      while (Wire.available()) (void)Wire.read();
+      return false;
     }
-    uint16_t got = Wire.requestFrom((int)EEPROM_ADDRESS, (int)n);
     for (uint16_t i = 0; i < n; i++) {
-      buf[done + i] = (i < got && Wire.available()) ? (uint8_t)Wire.read() : 0xFF;
+      if (!Wire.available()) return false;
+      buf[done + i] = (uint8_t)Wire.read();
     }
-    while (Wire.available()) Wire.read();
     done += n;
   }
+  return true;
 }
 
+// 坏点地址映射：raw>=512 从 512 开始即执行下半区行翻转（原版 >512 导致 512 映射错误）
+inline uint16_t map_deadpix_addr(uint16_t raw){
+  if (raw < (NUMBER_OF_PIXEL / 2)) return raw;
+  // 向下半区原始地址翻转：实际行 = 31 - row, 列不变
+  int32_t v = (int32_t)NUMBER_OF_PIXEL + (int32_t)(NUMBER_OF_PIXEL / 2) - (int32_t)raw
+            + 2 * (int32_t)(raw % PIXEL_PER_ROW) - (int32_t)PIXEL_PER_ROW;
+  if (v < 0) v = 0;
+  if (v > 1023) v = 1023;
+  return (uint16_t)v;
+}
 
-/********************************************************************
-   Function:        void write_sensor_byte( unsigned short addr)
-   Description:     write to sensor register
-   Dependencies:    register address (addr),
-                    number of bytes (n)
- *******************************************************************/
-byte write_sensor_byte(uint8_t deviceaddress, uint8_t registeraddress, uint8_t input) {
-  // Serial.printf("write_sensor_byte: deviceaddress: %d, registeraddress: %d, input: %d\n", deviceaddress, registeraddress, input);
+// ---------------------------------------------------------------------------
+// 读取并校验 EEPROM（128 字节头部 + 行式校准矩阵 + 静态 PixC 计算）
+// 失败返回 false（调用方每 200ms 重试并显示 CAL RETRY）
+// ---------------------------------------------------------------------------
+bool read_eeprom_arrays();
+
+bool read_eeprom_checked(){
+  uint8_t hdr[128];
+  if (!read_EEPROM_block(0x0000, hdr, 128)) return false;
+
+  // ---- 头部字段（使用 memcpy 读取浮点，避免未对齐/严格别名） ----
+  float pixcmin_l   = drv_rdf(hdr + E_PIXCMIN_1);
+  float pixcmax_l   = drv_rdf(hdr + E_PIXCMAX_1);
+  uint8_t gradscale_l = hdr[E_GRADSCALE];
+  uint16_t table_l  = drv_rd16(hdr + E_TABLENUMBER1);
+  uint8_t epsilon_l = hdr[E_EPSILON];
+  uint8_t mbit_l    = hdr[E_MBIT_CALIB];
+  uint8_t bias_l    = hdr[E_BIAS_CALIB];
+  uint8_t clk_l     = hdr[E_CLK_CALIB];
+  uint8_t bpa_l     = hdr[E_BPA_CALIB];
+  uint8_t pu_l      = hdr[E_PU_CALIB];
+  uint8_t arraytype_l = hdr[E_ARRAYTYPE];
+  uint16_t vddth1_l = drv_rd16(hdr + E_VDDTH1_1);
+  uint16_t vddth2_l = drv_rd16(hdr + E_VDDTH2_1);
+  float ptatgr_l    = drv_rdf(hdr + E_PTATGR_1);
+  float ptatoff_l   = drv_rdf(hdr + E_PTATOFF_1);
+  uint16_t ptatth1_l = drv_rd16(hdr + E_PTATTH1_1);
+  uint16_t ptatth2_l = drv_rd16(hdr + E_PTATTH2_1);
+  uint8_t vddscgrad_l = hdr[E_VDDSCGRAD];
+  uint8_t vddscoff_l  = hdr[E_VDDSCOFF];
+  int8_t  globaloff_l = (int8_t)hdr[E_GLOBALOFF];
+  uint16_t globalgain_l = drv_rd16(hdr + E_GLOBALGAIN_1);
+  uint32_t id_l      = drv_rd32(hdr + E_ID1);
+  uint8_t nrofdef_l  = hdr[E_NROFDEFPIX];
+
+  // ---- 合法性检查 ----
+  if (id_l == 0UL || id_l == 0xFFFFFFFFUL) return false;
+  if (table_l == 0 || table_l == 0xFFFF) return false;
+  if (nrofdef_l > ALLOWED_DEADPIX) return false;
+  if (ptatth1_l == ptatth2_l) return false;
+  if (epsilon_l < 1 || epsilon_l > 100) return false;
+  if (globalgain_l == 0 || globalgain_l == 0xFFFF) return false;
+  if (gradscale_l > 30 || vddscgrad_l > 30 || vddscoff_l > 30) return false;
+  if (!isfinite(pixcmin_l) || !isfinite(pixcmax_l) || !isfinite(ptatgr_l) || !isfinite(ptatoff_l)) return false;
+  if (pixcmax_l < pixcmin_l) return false;
+  // 拒绝明显损坏的全 0xFF TRIM 数据（其它保留位不拒绝，保持整字节写入原厂行为）
+  if (mbit_l == 0xFF && bias_l == 0xFF && clk_l == 0xFF && bpa_l == 0xFF && pu_l == 0xFF) return false;
+
+  // ---- 提交头部 ----
+  pixcmin = pixcmin_l; pixcmax = pixcmax_l;
+  gradscale = gradscale_l; vddscgrad = vddscgrad_l; vddscoff = vddscoff_l;
+  tablenumber = table_l; epsilon = epsilon_l;
+  mbit_calib = mbit_l; bias_calib = bias_l; clk_calib = clk_l; bpa_calib = bpa_l; pu_calib = pu_l;
+  arraytype = arraytype_l;
+  vddth1 = vddth1_l; vddth2 = vddth2_l;
+  ptatgr_float = ptatgr_l; ptatoff_float = ptatoff_l;
+  ptatth1 = ptatth1_l; ptatth2 = ptatth2_l;
+  globaloff = globaloff_l; globalgain = globalgain_l;
+  id = id_l; nrofdefpix = nrofdef_l;
+  return read_eeprom_arrays();
+}
+
+// 读取坏点表/热梯度/热偏置/P_ij(同时计算静态 PixC)/VDD 校准矩阵
+// 温度梯度、偏置、PixC 按整行 64 字节读取：上半区行号直接用，下半区 实际行号=47-EEPROM行号
+// VDD 数组 8 行：上 4 行直接用，下 4 行 实际行号=11-EEPROM行号
+bool read_eeprom_arrays(){
+  uint8_t rowbuf[64];
+
+  // ---- DeadPixAdr / DeadPixMask ----
+  if (nrofdefpix > 0) {
+    uint8_t buf[ALLOWED_DEADPIX * 2];
+    if (!read_EEPROM_block(E_DEADPIXADR, buf, (uint16_t)(2 * nrofdefpix))) return false;
+    for (int i = 0; i < nrofdefpix; i++) {
+      uint16_t raw = drv_rd16(buf + 2 * i);
+      if (raw >= NUMBER_OF_PIXEL) return false;
+      deadpixadr[i] = map_deadpix_addr(raw);
+    }
+    uint8_t mbuf[ALLOWED_DEADPIX];
+    if (!read_EEPROM_block(E_DEADPIXMASK, mbuf, (uint16_t)nrofdefpix)) return false;
+    for (int i = 0; i < nrofdefpix; i++) deadpixmask[i] = mbuf[i];
+  } else {
+    for (int i = 0; i < ALLOWED_DEADPIX; i++) { deadpixadr[i] = 0; deadpixmask[i] = 0; }
+  }
+
+  // ---- Thgrad / ThOffset / P_ij (各行 64 字节, 32 个 16bit) ----
+  bool pixc_ok = true;
+  for (int r = 0; r < 32; r++) {
+    int ar = (r < 16) ? r : (47 - r);
+    if (!read_EEPROM_block((uint16_t)(E_THGRAD + r * 64), rowbuf, 64)) return false;
+    for (int n = 0; n < 32; n++) thgrad[ar][n] = drv_s16(rowbuf + 2 * n);
+
+    if (!read_EEPROM_block((uint16_t)(E_THOFFSET + r * 64), rowbuf, 64)) return false;
+    for (int n = 0; n < 32; n++) thoffset[ar][n] = drv_s16(rowbuf + 2 * n);
+
+    if (!read_EEPROM_block((uint16_t)(E_PIJ + r * 64), rowbuf, 64)) return false;
+    for (int n = 0; n < 32; n++) {
+      uint16_t pij = drv_rd16(rowbuf + 2 * n);
+      // 原厂标定公式（初始化阶段允许 double）：
+      // PixC = (PixCmin + (PixCmax-PixCmin)*Pij/65535) * epsilon * globalgain / 1000000
+      double v = (double)pixcmin + ((double)pixcmax - (double)pixcmin) * (double)pij / 65535.0;
+      v = v * (double)epsilon * (double)globalgain / 1000000.0;
+      uint32_t pc = (uint32_t)(v + 0.5);
+      if (pc == 0) pixc_ok = false;
+      pixc_static[ar * PIXEL_PER_ROW + n] = pc;
+    }
+  }
+  if (!pixc_ok) return false;
+
+  // ---- VddCompGrad / VddCompOff（8 行 x 64 字节） ----
+  for (int r = 0; r < ROW_PER_BLOCK * 2; r++) {
+    int ar = (r < ROW_PER_BLOCK) ? r : (11 - r);
+    if (!read_EEPROM_block((uint16_t)(E_VDDCOMPGRAD + r * 64), rowbuf, 64)) return false;
+    for (int n = 0; n < 32; n++) vddcompgrad[ar][n] = drv_s16(rowbuf + 2 * n);
+    if (!read_EEPROM_block((uint16_t)(E_VDDCOMPOFF + r * 64), rowbuf, 64)) return false;
+    for (int n = 0; n < 32; n++) vddcompoff[ar][n] = drv_s16(rowbuf + 2 * n);
+  }
+  lastepsilon = epsilon;
+  return true;
+}
+
+// 兼容旧接口名
+void read_eeprom(){ (void)read_eeprom_checked(); }
+
+// ---------------------------------------------------------------------------
+// 传感器寄存器访问（全部传播真实错误状态）
+// ---------------------------------------------------------------------------
+bool write_sensor_byte(uint8_t deviceaddress, uint8_t registeraddress, uint8_t input){
   Wire.beginTransmission(deviceaddress);
   Wire.write(registeraddress);
   Wire.write(input);
-  byte result = Wire.endTransmission();
-  if (result != 0) {
-      Serial.printf("write_sensor_byte failed with error code: %d\n", result);
-  }
-  return 0;
+  return (Wire.endTransmission() == 0);
 }
 
-/********************************************************************
-   Function:        void read_sensor_register( uint16_t addr, uint8_t *dest, uint16_t n)
-   Description:     read sensor register
- *******************************************************************/
+bool write_calibration_settings_to_sensor(){
+  bool ok = true;
+  ok = write_sensor_byte(SENSOR_ADDRESS, TRIM_REGISTER1, mbit_calib) && ok; delay(5);
+  ok = write_sensor_byte(SENSOR_ADDRESS, TRIM_REGISTER2, bias_calib) && ok; delay(5);
+  ok = write_sensor_byte(SENSOR_ADDRESS, TRIM_REGISTER3, bias_calib) && ok; delay(5);
+  ok = write_sensor_byte(SENSOR_ADDRESS, TRIM_REGISTER4, clk_calib) && ok; delay(5);
+  ok = write_sensor_byte(SENSOR_ADDRESS, TRIM_REGISTER5, bpa_calib) && ok; delay(5);
+  ok = write_sensor_byte(SENSOR_ADDRESS, TRIM_REGISTER6, bpa_calib) && ok; delay(5);
+  ok = write_sensor_byte(SENSOR_ADDRESS, TRIM_REGISTER7, pu_calib) && ok; delay(5);
+  return ok;
+}
 
-void read_sensor_register(uint16_t addr, uint8_t *dest, uint16_t n)
-{
-  static int nBytes;
-  //Setup a series of chunked I2C_BUFFER_LENGTH byte reads
+// 读取传感器寄存器：短读/NAK 返回 false，禁止使用残留数据
+bool read_sensor_register(uint16_t addr, uint8_t* dest, uint16_t n){
   Wire.beginTransmission(SENSOR_ADDRESS);
-  Wire.write((uint8_t)addr); //MSB
-  if (Wire.endTransmission(false) != 0) //Do not release bus
-  {
-    Serial.println("No ack read");
-    return; //Sensor did not ACK
+  Wire.write((uint8_t)addr);
+  if (Wire.endTransmission(false) != 0) return false;
+  uint16_t got = (uint16_t)Wire.requestFrom((uint8_t)SENSOR_ADDRESS, (size_t)n);
+  if (got != n) {
+    while (Wire.available()) (void)Wire.read();
+    return false;
   }
-    nBytes = Wire.requestFrom((uint16_t)SENSOR_ADDRESS, n, true);
-    if (nBytes != n)
-    {
-      Serial.printf("need %d bytes, but got %d bytes\n", n, nBytes);
-    }
-    while (Wire.available()) {
-      *dest++  = Wire.read();
-    }
-  return; //Success
+  for (uint16_t i = 0; i < n; i++) {
+    if (!Wire.available()) return false;
+    dest[i] = (uint8_t)Wire.read();
+  }
+  return true;
 }
 
-/********************************************************************
-   Function:        void pixel_masking()
-   Description:     repair dead pixel by using the average of the neighbors
- *******************************************************************/
-void pixel_masking() {
-
-
-  uint8_t number_neighbours[ALLOWED_DEADPIX];
-  uint32_t temp_defpix[ALLOWED_DEADPIX];
-  for (int i = 0; i < nrofdefpix; i++) {
-    number_neighbours[i] = 0;
-    temp_defpix[i] = 0;
-
-    // top half
-    if (deadpixadr[i] < (unsigned short)(NUMBER_OF_PIXEL / 2)) {
-
-      if ( (deadpixmask[i] & 1 )  == 1) {
-        number_neighbours[i]++;
-        temp_defpix[i] = temp_defpix[i] + data_pixel[(deadpixadr[i] / PIXEL_PER_ROW) - 1][(deadpixadr[i] % PIXEL_PER_ROW)];
-      }
-
-      if ( (deadpixmask[i] & 2 )  == 2 ) {
-        number_neighbours[i]++;
-        temp_defpix[i] = temp_defpix[i] + data_pixel[(deadpixadr[i] / PIXEL_PER_ROW) - 1][(deadpixadr[i] % PIXEL_PER_ROW) + 1];
-      }
-
-      if ( (deadpixmask[i] & 4 )  == 4 ) {
-        number_neighbours[i]++;
-        temp_defpix[i] = temp_defpix[i] + data_pixel[(deadpixadr[i] / PIXEL_PER_ROW)][(deadpixadr[i] % PIXEL_PER_ROW) + 1];
-      }
-
-      if ( (deadpixmask[i] & 8 )  == 8 ) {
-        number_neighbours[i]++;
-        temp_defpix[i] = temp_defpix[i] + data_pixel[(deadpixadr[i] / PIXEL_PER_ROW) + 1][(deadpixadr[i] % PIXEL_PER_ROW) + 1];
-      }
-
-      if ( (deadpixmask[i] & 16 )  == 16 ) {
-        number_neighbours[i]++;
-        temp_defpix[i] = temp_defpix[i] + data_pixel[(deadpixadr[i] / PIXEL_PER_ROW) + 1][(deadpixadr[i] % PIXEL_PER_ROW)];
-      }
-
-      if ( (deadpixmask[i] & 32 )  == 32 ) {
-        number_neighbours[i]++;
-        temp_defpix[i] = temp_defpix[i] + data_pixel[(deadpixadr[i] / PIXEL_PER_ROW) + 1][(deadpixadr[i] % PIXEL_PER_ROW) - 1];
-      }
-
-      if ( (deadpixmask[i] & 64 )  == 64 ) {
-        number_neighbours[i]++;
-        temp_defpix[i] = temp_defpix[i] + data_pixel[(deadpixadr[i] / PIXEL_PER_ROW)][(deadpixadr[i] % PIXEL_PER_ROW) - 1];
-      }
-
-      if ( (deadpixmask[i] & 128 )  == 128 ) {
-        number_neighbours[i]++;
-        temp_defpix[i] = temp_defpix[i] + data_pixel[(deadpixadr[i] / PIXEL_PER_ROW) - 1][(deadpixadr[i] % PIXEL_PER_ROW) - 1];
-      }
-
-    }
-
-    // bottom half
-    else {
-
-      if ( (deadpixmask[i] & 1 )  == 1 ) {
-        number_neighbours[i]++;
-        temp_defpix[i] = temp_defpix[i] + data_pixel[(deadpixadr[i] / PIXEL_PER_ROW) + 1][(deadpixadr[i] % PIXEL_PER_ROW)];
-      }
-
-      if ( (deadpixmask[i] & 2 )  == 2 ) {
-        number_neighbours[i]++;
-        temp_defpix[i] = temp_defpix[i] + data_pixel[(deadpixadr[i] / PIXEL_PER_ROW) + 1][(deadpixadr[i] % PIXEL_PER_ROW) + 1];
-      }
-
-      if ( (deadpixmask[i] & 4 )  == 4 ) {
-        number_neighbours[i]++;
-        temp_defpix[i] = temp_defpix[i] + data_pixel[(deadpixadr[i] / PIXEL_PER_ROW)][(deadpixadr[i] % PIXEL_PER_ROW) + 1];
-      }
-
-      if ( (deadpixmask[i] & 8 )  == 8 ) {
-        number_neighbours[i]++;
-        temp_defpix[i] = temp_defpix[i] + data_pixel[(deadpixadr[i] / PIXEL_PER_ROW) - 1][(deadpixadr[i] % PIXEL_PER_ROW) + 1];
-      }
-
-      if ( (deadpixmask[i] & 16 )  == 16 ) {
-        number_neighbours[i]++;
-        temp_defpix[i] = temp_defpix[i] + data_pixel[(deadpixadr[i] / PIXEL_PER_ROW) - 1][(deadpixadr[i] % PIXEL_PER_ROW)];
-      }
-
-      if ( (deadpixmask[i] & 32 )  == 32 ) {
-        number_neighbours[i]++;
-        temp_defpix[i] = temp_defpix[i] + data_pixel[(deadpixadr[i] / PIXEL_PER_ROW) - 1][(deadpixadr[i] % PIXEL_PER_ROW) - 1];
-      }
-
-      if ( (deadpixmask[i] & 64 )  == 64 ) {
-        number_neighbours[i]++;
-        temp_defpix[i] = temp_defpix[i] + data_pixel[(deadpixadr[i] / PIXEL_PER_ROW)][(deadpixadr[i] % PIXEL_PER_ROW) - 1];
-      }
-
-      if ( (deadpixmask[i] & 128 )  == 128 ) {
-        number_neighbours[i]++;
-        temp_defpix[i] = temp_defpix[i] + data_pixel[(deadpixadr[i] / PIXEL_PER_ROW) + 1][(deadpixadr[i] % PIXEL_PER_ROW) - 1];
-      }
-    }
-
-    temp_defpix[i] = temp_defpix[i] / number_neighbours[i];
-    data_pixel[deadpixadr[i] / PIXEL_PER_ROW][deadpixadr[i] % PIXEL_PER_ROW] = temp_defpix[i];
-    data_q8[deadpixadr[i] / PIXEL_PER_ROW][deadpixadr[i] % PIXEL_PER_ROW] = (int32_t)temp_defpix[i] << 8;
-
-  }
-}
-
-
-/********************************************************************
-   Function:      calcPixC
-   Description:   calculates the pixel constants with the unscaled
-                  values from EEPROM
- *******************************************************************/
-void calcPixC() {
-
-  /* uses the formula from datasheet:
-
-                     PixC_uns[m][n]*(PixCmax-PixCmin)               epsilon   GlobalGain
-      PixC[m][n] = ( -------------------------------- + PixCmin ) * ------- * ----------
-                                  65535                               100        1000
-  */
-
-  double pixcij;
-  pixc2 = pixc2_0; // set pointer to start address of the allocated heap
-
-  for (int m = 0; m < DevConst.PixelPerColumn; m++) {
-    for (int n = 0; n < DevConst.PixelPerRow; n++) {
-
-      pixcij = (double)pixcmax;
-      pixcij -= (double)pixcmin;
-      pixcij /= (double)65535.0;
-      pixcij *= (double) * pixc2;
-      pixcij += (double)pixcmin;
-      pixcij /= (double)100.0;
-      pixcij *= (double)epsilon;
-      pixcij /= (double)10000.0;
-      pixcij *= (double)globalgain;
-      pixcij += 0.5;
-
-      *pixc2 = (unsigned long)pixcij;
-      pixc2++;
-
-    }
-  }
-
-  lastepsilon = epsilon;
-
-}
-
-
-/********************************************************************
-   Function:        calculate_pixel_temp()
-   Description:     compensate thermal, electrical offset and vdd and multiply sensitivity coeff
-                    look for the correct temp in lookup table
- *******************************************************************/
-void calculate_pixel_temp() {
-
-  int64_t vij_pixc_and_pcscaleval;
-  int64_t pixcij;
-  int64_t vdd_calc_steps;
-  uint16_t table_row, table_col;
-  int32_t vx, vy, ydist, dta;
-  signed long pixel;
-  pixc2 = pixc2_0; // set pointer to start address of the allocated heap
-
-
-  /******************************************************************************************************************
-    step 0: find column of lookup table
-  ******************************************************************************************************************/
-  for (int i = 0; i < NROFTAELEMENTS; i++) {
-    if (Ta > XTATemps[i]) {
-      table_col = i;
-    }
-  }
-  dta = Ta - XTATemps[table_col];
-  ydist = (int32_t)ADEQUIDISTANCE;
-
-
-  flag_min_max_initaled = false;
-  for (int m = 0; m < DevConst.PixelPerColumn; m++) {
-    for (int n = 0; n < DevConst.PixelPerRow; n++) {
-
-      /******************************************************************************************************************
-         step 1: use a variable with bigger data format for the compensation steps
-       ******************************************************************************************************************/
-      prob_lock = true;
-      pixel = (signed long) data_pixel[m][n];
-      prob_lock = false;
-      /******************************************************************************************************************
-         step 2: compensate thermal drifts (see datasheet, chapter: Thermal Offset)
-       ******************************************************************************************************************/
-      pixel -= (int32_t)(((int32_t)thgrad[m][n] * (int32_t)ptat_av_uint16) / (int32_t)gradscale_div);
-      pixel -= (int32_t)thoffset[m][n];
-
-      /******************************************************************************************************************
-         step 3: compensate electrical offset (see datasheet, chapter: Electrical Offset)
-       ******************************************************************************************************************/
-      if (m < DevConst.PixelPerColumn / 2) { // top half
-        pixel -= eloffset[m % DevConst.RowPerBlock][n];
-      }
-      else { // bottom half
-        pixel -= eloffset[m % DevConst.RowPerBlock + DevConst.RowPerBlock][n];
-      }
-
-      /******************************************************************************************************************
-         step 4: compensate vdd (see datasheet, chapter: Vdd Compensation)
-       ******************************************************************************************************************/
-      // first select VddCompGrad and VddCompOff for pixel m,n:
-      if (m < DevConst.PixelPerColumn / 2) {      // top half
-        vddcompgrad_n = vddcompgrad[m % DevConst.RowPerBlock][n];
-        vddcompoff_n = vddcompoff[m % DevConst.RowPerBlock][n];
-      }
-      else {       // bottom half
-        vddcompgrad_n = vddcompgrad[m % DevConst.RowPerBlock + DevConst.RowPerBlock][n];
-        vddcompoff_n = vddcompoff[m % DevConst.RowPerBlock + DevConst.RowPerBlock][n];
-      }
-      // now do the vdd calculation
-      vdd_calc_steps = vddcompgrad_n * ptat_av_uint16;
-      vdd_calc_steps = vdd_calc_steps / vddscgrad_div;
-      vdd_calc_steps = vdd_calc_steps + vddcompoff_n;
-      vdd_calc_steps = vdd_calc_steps * ( vdd_av_uint16 - vddth1 - ((vddth2 - vddth1) / (ptatth2 - ptatth1)) * (ptat_av_uint16  - ptatth1));
-      vdd_calc_steps = vdd_calc_steps / vddscoff_div;
-      pixel -= vdd_calc_steps;
-
-      /******************************************************************************************************************
-         step 5: multiply sensitivity coeff for each pixel (see datasheet, chapter: Object Temperature)
-       ******************************************************************************************************************/
-      vij_pixc_and_pcscaleval = pixel * (int64_t)PCSCALEVAL;
-      pixel =  (int32_t)(vij_pixc_and_pcscaleval / *pixc2);
-      pixc2++;
-      /******************************************************************************************************************
-         step 6: find correct temp for this sensor in lookup table and do a bilinear interpolation (see datasheet, chapter:  Look-up table)
-         v6.1: Q8 (0.1K*256) keeps fractional part of the LUT bilinear interpolation
-       ******************************************************************************************************************/
-      table_row = pixel + TABLEOFFSET;
-      table_row = table_row >> ADEXPBITS;
-      // bilinear interpolation (integer part in vx/vy, Q8 result in data_q8)
-      {
-        int32_t t00 = (int32_t)TempTable[table_row][table_col];
-        int32_t t01 = (int32_t)TempTable[table_row][table_col + 1];
-        int32_t t10 = (int32_t)TempTable[table_row + 1][table_col];
-        int32_t t11 = (int32_t)TempTable[table_row + 1][table_col + 1];
-        int32_t vx8, vy8, ypos, q8;
-        vx = t00 + (int32_t)(((int64_t)(t01 - t00) * (int64_t)dta) / (int64_t)TAEQUIDISTANCE);
-        vy = t10 + (int32_t)(((int64_t)(t11 - t10) * (int64_t)dta) / (int64_t)TAEQUIDISTANCE);
-        vx8 = (t00 << 8) + (int32_t)(((int64_t)(t01 - t00) * (int64_t)dta * 256) / (int64_t)TAEQUIDISTANCE);
-        vy8 = (t10 << 8) + (int32_t)(((int64_t)(t11 - t10) * (int64_t)dta * 256) / (int64_t)TAEQUIDISTANCE);
-        ypos = (int32_t)(pixel + TABLEOFFSET) - (int32_t)YADValues[table_row];
-        if (ypos < 0) ypos = 0;
-        if (ypos > ydist) ypos = ydist;
-        q8 = vx8 + (int32_t)(((int64_t)(vy8 - vx8) * (int64_t)ypos) / (int64_t)ydist);
-
-        /******************************************************************************************************************
-          step 7: add GlobalOffset (stored as signed char)
-        ******************************************************************************************************************/
-        q8 += ((int32_t)globaloff) << 8;
-
-        /******************************************************************************************************************
-          step 8: overwrite the uncompensate pixel with the new calculated compensated value
-        ******************************************************************************************************************/
-        data_q8[m][n] = q8;
-        pixel = (int32_t)((q8 >= 0) ? ((q8 + 128) >> 8) : -(((-q8) + 128) >> 8));
-      }
-      data_pixel[m][n] = (unsigned short)pixel;
-
-      /******************************************************************************************************************
-        step 9: find min and max value
-      ******************************************************************************************************************/
-      
-      if (flag_min_max_initaled == false) {
-        T_max = data_pixel[m][n];
-        T_min = data_pixel[m][n];
-        T_avg = data_pixel[m][n];
-        flag_min_max_initaled = true;
-      }
-      if (n<30 && m<30 && n > 2 && m > 2) {
-        if(data_pixel[m][n] < T_min) {
-          T_min = data_pixel[m][n];
-            x_min = n;
-            y_min = m;
-          }
-
-        if(data_pixel[m][n] > T_max) {
-          T_max = data_pixel[m][n];
-            x_max = n;
-            y_max = m;
-          }
-        T_avg = T_avg + data_pixel[m][n];
-      }
-    }
-  }
-  /******************************************************************************************************************
-    step 8: overwrite the uncompensate pixel with the new calculated compensated value
-  ******************************************************************************************************************/
-  T_avg = T_avg / 729;
-  pixel_masking();
-}
-
-
-/********************************************************************
-   Function:      calc_timert(uint8_t clk, uint8_t mbit)
-   Description:   calculate the duration of the timer which reads the sensor blocks
- *******************************************************************/
-word calc_timert(uint8_t clk, uint8_t mbit) {
-
-  float a;
-  uint16_t calculated_timer_duration;
-
-  float Fclk_float = 12000000.0 / 63.0 * (float)clk + 1000000.0;    // calc clk in Hz
-  a = 32.0 * ((float)pow(2, (unsigned char)(mbit & 0b00001111)) + 4.0) / Fclk_float;
-
-  calculated_timer_duration = (unsigned short)(0.98 * a * 1000000); // c in s | timer_duration in µs
-  return calculated_timer_duration;
-}
-
-
-
-/********************************************************************
-   Function:        void readblockinterrupt()
-   Description:     read one sensor block and change configuration register to next block
-                    (also read electrical offset when read_eloffset_next_pic is set)
- *******************************************************************/
-void readblockinterrupt() {
-  unsigned char bottomblock;
-  ReadingRoutineEnable = 0;
-  TimerLib.clearTimer();
-  // delay(15);
-  // wait for end of conversion bit (~27ms)
-  // check EOC bit
-  read_sensor_register( STATUS_REGISTER, (uint8_t*)&statusreg, 1);
-  // Serial.printf("statusreg: %d\n", statusreg);
-  while (bitRead(statusreg, 0) == 0) {
-    read_sensor_register( STATUS_REGISTER, (uint8_t*)&statusreg, 1);
-    delay(10);
-  }
-  // get data of top half:
-  read_sensor_register( TOP_HALF, (uint8_t*)&RAMoutput[read_block_num], BLOCK_LENGTH);
-  bottomblock = (unsigned char)((unsigned char)(NUMBER_OF_BLOCKS + 1) * 2 - read_block_num - 1);
-  read_sensor_register( BOTTOM_HALF, (uint8_t*)&RAMoutput[bottomblock], BLOCK_LENGTH);
-
-  read_block_num++;
-  // Serial.printf("block %d sampled\n", read_block_num);
-  if (read_block_num < NUMBER_OF_BLOCKS) {
-    // to start sensor set configuration register to 0x09
-    // |    RFU    |   Block   | Start | VDD_MEAS | BLIND | WAKEUP |
-    // |  0  |  0  |  x  |  x  |   1   |    0     |   0   |    1   |
-    write_sensor_byte(SENSOR_ADDRESS, CONFIGURATION_REGISTER, (unsigned char)(0x09 + (0x10 * read_block_num) + (0x04 * switch_ptat_vdd)));
-  }
-  else {
-    //*******************************************************************
-    // all blocks for the current image are sampled, now check if its time
-    // to get new electrical offsets and/or for switching PTAT and VDD
-    //*******************************************************************
-    // Serial.println("all blocks for the current image are sampled");
-    if (read_eloffset_next_pic) {
-      read_eloffset_next_pic = 0;
-      // |    RFU    |   Block   | Start | VDD_MEAS | BLIND | WAKEUP |
-      // |  0  |  0  |  0  |  0  |   1   |    0     |   1   |    1   |
-      write_sensor_byte(SENSOR_ADDRESS, CONFIGURATION_REGISTER, (unsigned char)(0x0B + (0x04 * switch_ptat_vdd)));
-      new_offsets = 1;
-    }
-    else {
-      if (picnum > 1)
-        state = 1; // state = 1 means that all required blocks are sampled
-      picnum++; // increase the picture counter
-      // check if the next sample routine should include electrical offsets
-      if ((unsigned char)(picnum % READ_ELOFFSET_EVERYX) == 0)
-        read_eloffset_next_pic = 1;
-      if (DevConst.PTATVDDSwitch)
-        switch_ptat_vdd ^= 1;
-      read_block_num = 0;
-      // |    RFU    |   Block   | Start | VDD_MEAS | BLIND | WAKEUP |
-      // |  0  |  0  |  0  |  0  |   1   |    0     |   0   |    1   |
-      write_sensor_byte(SENSOR_ADDRESS, CONFIGURATION_REGISTER, (unsigned char)(0x09 + (0x04 * switch_ptat_vdd)));
-    }
-  }
-  TimerLib.setInterval_us(ISR, timert);
-  ReadingRoutineEnable = 1;
-}
-
-
-/********************************************************************
-   Function:        void read_eeprom()
-   Description:     read all values from eeprom
- *******************************************************************/
-void read_eeprom() {
-  int m = 0;
-  int n = 0;
-  byte b[4];
-  id = read_EEPROM_byte(E_ID4) << 24 | read_EEPROM_byte(E_ID3) << 16 | read_EEPROM_byte(E_ID2) << 8 | read_EEPROM_byte(E_ID1);
-  mbit_calib = read_EEPROM_byte(E_MBIT_CALIB);
-  bias_calib = read_EEPROM_byte(E_BIAS_CALIB);
-  clk_calib = read_EEPROM_byte(E_CLK_CALIB);
-  bpa_calib = read_EEPROM_byte(E_BPA_CALIB);
-  pu_calib = read_EEPROM_byte(E_PU_CALIB);
-  mbit_user = read_EEPROM_byte(E_MBIT_USER);
-  bias_user = read_EEPROM_byte(E_BIAS_USER);
-  clk_user = read_EEPROM_byte(E_CLK_USER);
-  bpa_user = read_EEPROM_byte(E_BPA_USER);
-  pu_user = read_EEPROM_byte(E_PU_USER);
-  vddth1 = read_EEPROM_byte(E_VDDTH1_2) << 8 | read_EEPROM_byte(E_VDDTH1_1);
-  vddth2 = read_EEPROM_byte(E_VDDTH2_2) << 8 | read_EEPROM_byte(E_VDDTH2_1);
-  vddscgrad = read_EEPROM_byte(E_VDDSCGRAD);
-  vddscoff = read_EEPROM_byte(E_VDDSCOFF);
-  ptatth1 = read_EEPROM_byte(E_PTATTH1_2) << 8 | read_EEPROM_byte(E_PTATTH1_1);
-  ptatth2 = read_EEPROM_byte(E_PTATTH2_2) << 8 | read_EEPROM_byte(E_PTATTH2_1);
-  nrofdefpix = read_EEPROM_byte(E_NROFDEFPIX);
-  gradscale = read_EEPROM_byte(E_GRADSCALE);
-  tablenumber = read_EEPROM_byte(E_TABLENUMBER2) << 8 | read_EEPROM_byte(E_TABLENUMBER1);
-  arraytype = read_EEPROM_byte(E_ARRAYTYPE);
-  b[0] = read_EEPROM_byte(E_PTATGR_1);
-  b[1] = read_EEPROM_byte(E_PTATGR_2);
-  b[2] = read_EEPROM_byte(E_PTATGR_3);
-  b[3] = read_EEPROM_byte(E_PTATGR_4);
-  ptatgr_float = *(float*)b;
-  b[0] = read_EEPROM_byte(E_PTATOFF_1);
-  b[1] = read_EEPROM_byte(E_PTATOFF_2);
-  b[2] = read_EEPROM_byte(E_PTATOFF_3);
-  b[3] = read_EEPROM_byte(E_PTATOFF_4);
-  ptatoff_float = *(float*)b;
-  b[0] = read_EEPROM_byte(E_PIXCMIN_1);
-  b[1] = read_EEPROM_byte(E_PIXCMIN_2);
-  b[2] = read_EEPROM_byte(E_PIXCMIN_3);
-  b[3] = read_EEPROM_byte(E_PIXCMIN_4);
-  pixcmin = *(float*)b;
-  b[0] = read_EEPROM_byte(E_PIXCMAX_1);
-  b[1] = read_EEPROM_byte(E_PIXCMAX_2);
-  b[2] = read_EEPROM_byte(E_PIXCMAX_3);
-  b[3] = read_EEPROM_byte(E_PIXCMAX_4);
-  pixcmax = *(float*)b;
-  epsilon = read_EEPROM_byte(E_EPSILON);
-  globaloff = read_EEPROM_byte(E_GLOBALOFF);
-  globalgain = read_EEPROM_byte(E_GLOBALGAIN_2) << 8 | read_EEPROM_byte(E_GLOBALGAIN_1);
-
-
-  // for (int m = 0; m < DevConst.PixelPerColumn; m++) {
-  //   for (int n = 0; n < DevConst.PixelPerRow; n++) {
-
-  // ===== 以下校准数组改用连续块读取（原来逐字节事务读取要好几秒） =====
-  // --- DeadPixAdr ---
-  {
-    uint8_t buf[ALLOWED_DEADPIX * 2];
-    read_EEPROM_block(E_DEADPIXADR, buf, (uint16_t)(2 * nrofdefpix));
-    for (int i = 0; i < nrofdefpix; i++) {
-      deadpixadr[i] = ((unsigned short)buf[2 * i + 1] << 8) | buf[2 * i];
-      if (deadpixadr[i] > (unsigned short)(DevConst.NumberOfPixel / 2)) {
-        deadpixadr[i] = (unsigned short)(DevConst.NumberOfPixel) + (unsigned short)(DevConst.NumberOfPixel / 2) - deadpixadr[i] + 2 * (unsigned short)(deadpixadr[i] % DevConst.PixelPerRow) - DevConst.PixelPerRow;
-      }
-    }
-  }
-  // --- DeadPixMask ---
-  {
-    uint8_t buf[ALLOWED_DEADPIX];
-    read_EEPROM_block(E_DEADPIXMASK, buf, (uint16_t)nrofdefpix);
-    for (int i = 0; i < nrofdefpix; i++) deadpixmask[i] = buf[i];
-  }
-  // --- Thgrad_ij, ThOffset_ij and P_ij ---
-  {
-    static uint8_t buf[NUMBER_OF_PIXEL * 2];
-    // Thgrad
-    read_EEPROM_block(E_THGRAD, buf, NUMBER_OF_PIXEL * 2);
-    m = 0; n = 0;
-    for (int i = 0; i < NUMBER_OF_PIXEL / 2; i++) {
-      thgrad[m][n] = (signed short)(((unsigned short)buf[2 * i + 1] << 8) | buf[2 * i]);
-      if (++n == PIXEL_PER_ROW) { n = 0; m++; }
-    }
-    m = PIXEL_PER_COLUMN - 1; n = 0;
-    for (int i = NUMBER_OF_PIXEL / 2; i < NUMBER_OF_PIXEL; i++) {
-      thgrad[m][n] = (signed short)(((unsigned short)buf[2 * i + 1] << 8) | buf[2 * i]);
-      if (++n == PIXEL_PER_ROW) { n = 0; m--; }
-    }
-    // ThOffset
-    read_EEPROM_block(E_THOFFSET, buf, NUMBER_OF_PIXEL * 2);
-    m = 0; n = 0;
-    for (int i = 0; i < NUMBER_OF_PIXEL / 2; i++) {
-      thoffset[m][n] = (signed short)(((unsigned short)buf[2 * i + 1] << 8) | buf[2 * i]);
-      if (++n == PIXEL_PER_ROW) { n = 0; m++; }
-    }
-    m = PIXEL_PER_COLUMN - 1; n = 0;
-    for (int i = NUMBER_OF_PIXEL / 2; i < NUMBER_OF_PIXEL; i++) {
-      thoffset[m][n] = (signed short)(((unsigned short)buf[2 * i + 1] << 8) | buf[2 * i]);
-      if (++n == PIXEL_PER_ROW) { n = 0; m--; }
-    }
-    // P_ij  (pixel constants)
-    read_EEPROM_block(E_PIJ, buf, NUMBER_OF_PIXEL * 2);
-    pixc2 = pixc2_0;
-    m = 0; n = 0;
-    for (int i = 0; i < NUMBER_OF_PIXEL / 2; i++) {
-      *(pixc2 + m * PIXEL_PER_ROW + n) = (unsigned long)(((unsigned short)buf[2 * i + 1] << 8) | buf[2 * i]);
-      if (++n == PIXEL_PER_ROW) { n = 0; m++; }
-    }
-    m = PIXEL_PER_COLUMN - 1; n = 0;
-    for (int i = NUMBER_OF_PIXEL / 2; i < NUMBER_OF_PIXEL; i++) {
-      *(pixc2 + m * PIXEL_PER_ROW + n) = (unsigned long)(((unsigned short)buf[2 * i + 1] << 8) | buf[2 * i]);
-      if (++n == PIXEL_PER_ROW) { n = 0; m--; }
-    }
-  }
-  // --- VddCompGrad / VddCompOff ---
-  {
-    static uint8_t buf[PIXEL_PER_BLOCK * 4]; // 512 字节 = 256 个 16bit 值
-    // VddCompGrad
-    read_EEPROM_block(E_VDDCOMPGRAD, buf, PIXEL_PER_BLOCK * 4);
-    m = 0; n = 0;
-    for (int i = 0; i < PIXEL_PER_BLOCK; i++) {
-      vddcompgrad[m][n] = (signed short)(((unsigned short)buf[2 * i + 1] << 8) | buf[2 * i]);
-      if (++n == PIXEL_PER_ROW) { n = 0; m++; }
-    }
-    m = ROW_PER_BLOCK * 2 - 1; n = 0;
-    for (int i = PIXEL_PER_BLOCK; i < PIXEL_PER_BLOCK * 2; i++) {
-      vddcompgrad[m][n] = (signed short)(((unsigned short)buf[2 * i + 1] << 8) | buf[2 * i]);
-      if (++n == PIXEL_PER_ROW) { n = 0; m--; }
-    }
-    // VddCompOff
-    read_EEPROM_block(E_VDDCOMPOFF, buf, PIXEL_PER_BLOCK * 4);
-    m = 0; n = 0;
-    for (int i = 0; i < PIXEL_PER_BLOCK; i++) {
-      vddcompoff[m][n] = (signed short)(((unsigned short)buf[2 * i + 1] << 8) | buf[2 * i]);
-      if (++n == PIXEL_PER_ROW) { n = 0; m++; }
-    }
-    m = ROW_PER_BLOCK * 2 - 1; n = 0;
-    for (int i = PIXEL_PER_BLOCK; i < PIXEL_PER_BLOCK * 2; i++) {
-      vddcompoff[m][n] = (signed short)(((unsigned short)buf[2 * i + 1] << 8) | buf[2 * i]);
-      if (++n == PIXEL_PER_ROW) { n = 0; m--; }
-    }
-  }
-}
-
-
-/********************************************************************
-   Function:        void sort_data()
-   Description:     sort the raw data blocks in 2d array and calculate ambient temperature, ptat and vdd
- *******************************************************************/
-void sort_data() {
-
-  unsigned long sum = 0;
-  unsigned short pos = 0;
-
-  for (int m = 0; m < DevConst.RowPerBlock; m++) {
-    for (int n = 0; n < DevConst.PixelPerRow; n++) {
-
-      /*
-         for example: a normal line of RAMoutput for HTPAd80x64 looks like:
-         RAMoutput[0][] = [ PTAT(MSB), PTAT(LSB), DATA0[MSB], DATA0[LSB], DATA1[MSB], DATA1[LSB], ... , DATA640[MSB], DATA640LSB];
-                                                      |
-                                                      |-- DATA_Pos = 2 (first data byte)
-      */
-      pos = (unsigned short)(2 * n + DevConst.DataPos + m * 2 * DevConst.PixelPerRow);
-
-
-
-      /******************************************************************************************************************
-        new PIXEL values
-      ******************************************************************************************************************/
-      for (int i = 0; i < DevConst.NumberOfBlocks; i++) {
-        // top half
-        data_pixel[m + i * DevConst.RowPerBlock][n] =
-          (unsigned short)(RAMoutput[i][pos] << 8 | RAMoutput[i][pos + 1]);
-        // bottom half
-        data_pixel[DevConst.PixelPerColumn - 1 - m - i * DevConst.RowPerBlock][n] =
-          (unsigned short)(RAMoutput[2 * DevConst.NumberOfBlocks + 2 - i - 1][pos] << 8 | RAMoutput[2 * DevConst.NumberOfBlocks + 2 - i - 1][pos + 1]);
-      }
-
-
-      /******************************************************************************************************************
-        new electrical offset values (store them in electrical offset buffer and calculate the average for pixel compensation
-      ******************************************************************************************************************/
-      if (picnum % ELOFFSETS_BUFFER_SIZE == 1) {
-        if ((!eloffset[m][n]) || (picnum < ELOFFSETS_FILTER_START_DELAY)) {
-          // top half
-          eloffset[m][n] = (unsigned short)(RAMoutput[DevConst.NumberOfBlocks][pos] << 8 | RAMoutput[DevConst.NumberOfBlocks][pos + 1]);
-          // bottom half
-          eloffset[2 * DevConst.RowPerBlock - 1 - m][n] = (unsigned short)(RAMoutput[DevConst.NumberOfBlocks + 1][pos] << 8 | RAMoutput[DevConst.NumberOfBlocks + 1][pos + 1]);
-          use_eloffsets_buffer = 1;
-
-        }
-        else {
-          // use a moving average filter
-          // top half
-          sum = (unsigned long)eloffset[m][n] * (unsigned long)(ELOFFSETS_BUFFER_SIZE - 1);
-          sum += (unsigned long)(RAMoutput[DevConst.NumberOfBlocks][pos] << 8 | RAMoutput[DevConst.NumberOfBlocks][pos + 1]);
-          eloffset[m][n] = (unsigned short)((float)sum / ELOFFSETS_BUFFER_SIZE + 0.5);
-          // bottom half
-          sum = (unsigned long)eloffset[2 * DevConst.RowPerBlock - 1 - m][n] * (unsigned long)(ELOFFSETS_BUFFER_SIZE - 1);
-          sum += (unsigned long)(RAMoutput[DevConst.NumberOfBlocks + 1][pos] << 8 | RAMoutput[DevConst.NumberOfBlocks + 1][pos + 1]);
-          eloffset[2 * DevConst.RowPerBlock - 1 - m][n] = (unsigned short)((float)sum / ELOFFSETS_BUFFER_SIZE + 0.5);
-        }
-      }
-
-    }
-
-  }
-
-
-
-  /******************************************************************************************************************
-    new PTAT values (store them in PTAT buffer and calculate the average for pixel compensation
-  ******************************************************************************************************************/
-  if (switch_ptat_vdd == 1) {
-    sum = 0;
-    // calculate ptat average (datasheet, chapter: 11.1 Ambient Temperature )
-    for (int i = 0; i < DevConst.NumberOfBlocks; i++) {
-      // block top half
-      sum += (unsigned short)(RAMoutput[i][DevConst.PTATPos] << 8 | RAMoutput[i][DevConst.PTATPos + 1]);
-      // block bottom half
-      sum += (unsigned short)(RAMoutput[2 * DevConst.NumberOfBlocks - i + 1][DevConst.PTATPos] << 8 | RAMoutput[2 * DevConst.NumberOfBlocks - i + 1][DevConst.PTATPos + 1]);
-    }
-    ptat_av_uint16 = (unsigned short)((float)sum / (float)(2.0 * DevConst.NumberOfBlocks));
-    Ta = (unsigned short)((unsigned short)ptat_av_uint16 * (float)ptatgr_float + (float)ptatoff_float);
-
-
-    ptat_buffer[ptat_i] = ptat_av_uint16;
-    ptat_i++;
-    if (ptat_i == PTAT_BUFFER_SIZE) {
-      if (use_ptat_buffer == 0) {
-        //Serial.print(" | PTAT buffer complete");
-        use_ptat_buffer = 1;
-      }
-      ptat_i = 0;
-    }
-
-    if (use_ptat_buffer) {
-      // now overwrite the old ptat average
-      sum = 0;
-      for (int i = 0; i < PTAT_BUFFER_SIZE; i++) {
-        sum += ptat_buffer[i];
-      }
-      ptat_av_uint16 = (uint16_t)((float)sum / PTAT_BUFFER_SIZE);
-    }
-
-
-  }
-
-
-  /******************************************************************************************************************
-    new VDD values (store them in VDD buffer and calculate the average for pixel compensation
-  ******************************************************************************************************************/
-  if (switch_ptat_vdd == 0) {
-    sum = 0;
-    // calculate vdd average (datasheet, chapter: 11.4 Vdd Compensation )
-    for (int i = 0; i < DevConst.NumberOfBlocks; i++) {
-      // block top half
-      sum += (unsigned short)(RAMoutput[i][DevConst.VDDPos] << 8 | RAMoutput[i][DevConst.VDDPos + 1]);
-      // block bottom half
-      sum += (unsigned short)(RAMoutput[2 * DevConst.NumberOfBlocks - i + 1][DevConst.VDDPos] << 8 | RAMoutput[2 * DevConst.NumberOfBlocks - i + 1][DevConst.VDDPos + 1]);
-    }
-    vdd_av_uint16 = (unsigned short)((float)sum / (float)(2.0 * DevConst.NumberOfBlocks));
-
-
-    // write into vdd buffer
-    vdd_buffer[vdd_i] = vdd_av_uint16;
-    vdd_i++;
-    if (vdd_i == VDD_BUFFER_SIZE) {
-      if (use_vdd_buffer == 0) {
-        //Serial.print(" | VDD buffer complete");
-        use_vdd_buffer = 1;
-      }
-      vdd_i = 0;
-    }
-    if (use_vdd_buffer) {
-      sum = 0;
-      for (int i = 0; i < VDD_BUFFER_SIZE; i++) {
-        sum += vdd_buffer[i];
-      }
-      // now overwrite the old vdd average
-      vdd_av_uint16 = (uint16_t)((float)sum / VDD_BUFFER_SIZE);
-    }
-
-  }
-
-}
-
-
-/********************************************************************
-   Function:        void write_calibration_settings_to_sensor()
-   Description:     write calibration data (from eeprom) to trim registers (sensor)
- *******************************************************************/
-void write_calibration_settings_to_sensor() {
-
-  write_sensor_byte(SENSOR_ADDRESS, TRIM_REGISTER1, mbit_calib);
-  delay(5);
-  write_sensor_byte(SENSOR_ADDRESS, TRIM_REGISTER2, bias_calib);
-  delay(5);
-  write_sensor_byte(SENSOR_ADDRESS, TRIM_REGISTER3, bias_calib);
-  delay(5);
-  write_sensor_byte(SENSOR_ADDRESS, TRIM_REGISTER4, clk_calib);
-  delay(5);
-  write_sensor_byte(SENSOR_ADDRESS, TRIM_REGISTER5, bpa_calib);
-  delay(5);
-  write_sensor_byte(SENSOR_ADDRESS, TRIM_REGISTER6, bpa_calib);
-  delay(5);
-  write_sensor_byte(SENSOR_ADDRESS, TRIM_REGISTER7, pu_calib);
-  delay(5);
-}
-
-
-/********************************************************************
-   Function:        void read_EEPROM_byte(unsigned int eeaddress )
-   Description:     read eeprom register as 8
-   Dependencies:    register address (address)
- *******************************************************************/
-byte write_EEPROM_byte(unsigned short address, unsigned char content ) {
-
-  Wire.beginTransmission(EEPROM_ADDRESS);
-  Wire.write((int)(address >> 8));   // MSB
-  Wire.write((int)(address & 0xFF)); // LSB
-  Wire.write(content);
-  Wire.endTransmission();
-  return 0;
-
-}
-
-
-
-
-/********************************************************************
-   Function:        void write_user_settings_to_sensor()
-
-   Description:     write calibration data (from eeprom) to trim registers (sensor)
-
-   Dependencies:
- *******************************************************************/
-void write_user_settings_to_sensor() {
-  write_sensor_byte(SENSOR_ADDRESS, TRIM_REGISTER1, mbit_user);
-  delay(5);
-  write_sensor_byte(SENSOR_ADDRESS, TRIM_REGISTER2, bias_user);
-  delay(5);
-  write_sensor_byte(SENSOR_ADDRESS, TRIM_REGISTER3, bias_user);
-  delay(5);
-  write_sensor_byte(SENSOR_ADDRESS, TRIM_REGISTER4, clk_user);
-  delay(5);
-  write_sensor_byte(SENSOR_ADDRESS, TRIM_REGISTER5, bpa_user);
-  delay(5);
-  write_sensor_byte(SENSOR_ADDRESS, TRIM_REGISTER6, bpa_user);
-  delay(5);
-  write_sensor_byte(SENSOR_ADDRESS, TRIM_REGISTER7, pu_user);
-  delay(5);
-}
-
-
-/********************************************************************
- ********************************************************************
-    - - - PART 4: SERIAL FUNCTIONS - - -
-  checkSerial()
-  print_eeprom_header()
-  print_eeprom_hex()
-  print_menu()
- ********************************************************************
- ********************************************************************/
-/********************************************************************
-   Function:        print_eeprom_header()
-   Description:
- *******************************************************************/
-void print_eeprom_header() {
-  Serial.print("data\t\tregister\ttype\t\tvalue\n");
-  Serial.println("------------------------------------------------------------");
-  Serial.print("PixCmin\t\t0x00-0x03\tfloat\t\t");
-  Serial.println(pixcmin, 0);
-  Serial.print("PixCmax\t\t0x04-0x07\tfloat\t\t");
-  Serial.println(pixcmax, 0);
-  Serial.print("gradScale\t0x08\t\tunsigned char\t");
-  Serial.println(gradscale);
-  Serial.print("TN\t\t0x0B-0x0C\tunsigned short\t");
-  Serial.println(tablenumber);
-  Serial.print("epsilon\t\t0x0D\t\tunsigned char\t");
-  Serial.println(epsilon);
-  Serial.print("MBIT(calib)\t0x1A\t\tunsigned char\t");
-  Serial.println(mbit_calib);
-  Serial.print("BIAS(calib)\t0x1B\t\tunsigned char\t");
-  Serial.println(bias_calib);
-  Serial.print("CLK(calib)\t0x1C\t\tunsigned char\t");
-  Serial.println(clk_calib);
-  Serial.print("BPA(calib)\t0x1D\t\tunsigned char\t");
-  Serial.println(bpa_calib);
-  Serial.print("PU(calib)\t0x1E\t\tunsigned char\t");
-  Serial.println(pu_calib);
-  Serial.print("Arraytype\t0x22\t\tunsigned char\t");
-  Serial.println(arraytype);
-  Serial.print("VDDTH1\t\t0x26-0x27\tunsigned short\t");
-  Serial.println(vddth1);
-  Serial.print("VDDTH2\t\t0x28-0x29\tunsigned short\t");
-  Serial.println(vddth2);
-  Serial.print("PTAT-gradient\t0x34-0x37\tfloat\t\t");
-  Serial.println(ptatgr_float, 4);
-  Serial.print("PTAT-offset\t0x38-0x3B\tfloat\t\t");
-  Serial.println(ptatoff_float, 4);
-  Serial.print("PTAT(Th1)\t0x3C-0x3D\tunsigned short\t");
-  Serial.println(ptatth1);
-  Serial.print("PTAT(Th2)\t0x3E-0x3F\tunsigned short\t");
-  Serial.println(ptatth2);
-  Serial.print("VddScGrad\t0x4E\t\tunsigned char\t");
-  Serial.println(vddscgrad);
-  Serial.print("VddScOff\t0x4F\t\tunsigned char\t");
-  Serial.println(vddscoff);
-  Serial.print("GlobalOff\t0x54\t\tsigned char\t");
-  Serial.println(globaloff);
-  Serial.print("GlobalGain\t0x55-0x56\tunsigned short\t");
-  Serial.println(globalgain);
-  Serial.print("SensorID\t0x74-0x77\tunsigned long\t");
-  Serial.println(id);
-}
-
-/********************************************************************
-   Function:        print_eeprom_hex()
-   Description:     print eeprom contint as hex values
- *******************************************************************/
-void print_eeprom_hex() {
-
-  Serial.print("\n\n\n---PRINT EEPROM (HEX)---\n");
-  Serial.print("\n\n\t\t\t0x00\t0x01\t0x02\t0x03\t0x04\t0x05\t0x06\t0x07\t0x08\t0x09\t0x0A\t0x0B\t0x0C\t0x0D\t0x0E\t0x0F\n");
-
-  // line
-  for (int i = 0; i < 75; i++) {
-    Serial.print("- ");
-  }
-
-  for (int i = 0; i < EEPROM_SIZE; i++) {
-
-
-    if (i % 16 == 0) {
-      Serial.print("\n");
-
-      if (i < E_DEADPIXADR) {
-        Serial.print("HEADER\t0x");
-        Serial.print(i, HEX);
-        Serial.print("\t|\t");
-      }
-      else if (i < 0x00D0) {
-        Serial.print("DEADPIX\t0x");
-        Serial.print(i, HEX);
-        Serial.print("\t|\t");
-      }
-      else if (i < E_VDDCOMPGRAD) {
-        Serial.print("FREE\t0x");
-        Serial.print(i, HEX);
-        Serial.print("\t|\t");
-      }
-      else if (i < E_VDDCOMPOFF) {
-        Serial.print("VDDGRAD\t0x");
-        Serial.print(i, HEX);
-        Serial.print("\t|\t");
-      }
-      else if (i < E_THGRAD) {
-        Serial.print("VDDOFF\t0x");
-        Serial.print(i, HEX);
-        Serial.print("\t|\t");
-      }
-      else if (i < E_THOFFSET) {
-        Serial.print("THGRAD\t0x");
-        Serial.print(i, HEX);
-        Serial.print("\t|\t");
-      }
-      else if (i < E_PIJ) {
-        Serial.print("THOFF\t0x");
-        Serial.print(i, HEX);
-        Serial.print("\t|\t");
-      }
-      else if (i < (E_PIJ + 2*NUMBER_OF_PIXEL)) {
-        Serial.print("PIXC\t0x");
-        Serial.print(i, HEX);
-        Serial.print("\t|\t");
-      }
-      else {
-        Serial.print("FREE\t0x");
-        Serial.print(i, HEX);
-        Serial.print("\t|\t");
-      }
-    }
-    else {
-      Serial.print("\t");
-    }
-
-    Serial.print("0x");
-    if (read_EEPROM_byte(i) < 0x10) {
-      Serial.print("0");
-    }
-    Serial.print(read_EEPROM_byte(i), HEX);
-
-  }
-
-  Serial.print("\n\n\n\ndone (m... back to menu)\n\n\n");
-}
-
-
-
-/********************************************************************
-   Function:      print_menu()
-   Description:
- *******************************************************************/
-void print_menu() {
-  Serial.println("\n\n\n***************************************************");
-  Serial.println("Application Shield                      /_/eimann");
-  Serial.println("for ESP32-DevkitC                      / /   Sensor");
-
-  Serial.println("\nYou can choose one of these options by sending the \ncharacter\n ");
-  Serial.println("read SENSOR values:");
-  Serial.println("  a... final array temperatures (in deci Kelvin)");
-  Serial.println("  b... show all raw values (in digits)");
-  Serial.println("  c... show all calculation steps");
-  Serial.println("read EEPROM values:");
-  Serial.println("  d... whole eeprom content (in hexadecimal)");
-  Serial.println("  e... Header values");
-  Serial.println("  f... VddCompGrad");
-  Serial.println("  g... VddCompOff");
-  Serial.println("  h... ThGrad");
-  Serial.println("  i... ThOff");
-  Serial.println("  j... PixC (scaled)");
-  Serial.println("write/change EEPROM values:");
-  Serial.println("  k... increase emissivity by 1");
-  Serial.println("  l... decrease emissivity by 1");
-  Serial.println("\t\t\t\t\tver2.2 (dp)");
-  Serial.println("***************************************************\n\n\n");
-}
-
-
-/********************************************************************
-   Function:        print_final_array()
-   Description:
- *******************************************************************/
-void print_final_array(void) {
-  Serial.println("\n\n---pixel data ---");
-  for (int m = 0; m < DevConst.PixelPerColumn; m++) {
-    for (int n = 0; n < DevConst.PixelPerRow; n++) {
-      Serial.print(data_pixel[m][n]);
-      Serial.print("\t");
-    }
-    Serial.println("");
-  }
-}
-
-/********************************************************************
-   Function:        print_RAM_array()
-   Description:
- *******************************************************************/
-void print_RAM_array(void) {
-  Serial.print("\n\n\n---pixel data ---\n");
-  for (int m = 0; m < (2 * NUMBER_OF_BLOCKS + 2); m++) {
-    for (int n = 0; n < BLOCK_LENGTH; n++) {
-      Serial.print(RAMoutput[m][n], HEX);
-      Serial.print("\t");
-    }
-    Serial.print("\n");
-  }
-  Serial.print("\n\n\n");
-}
-
-/********************************************************************
-   Function:        checkSerial()
-   Description:
- *******************************************************************/
-void checkSerial() {
-  serial_input = Serial.read();
-
-  switch (serial_input) {
-    case 0xFF:
-      //nothing
-      break;
-
-    case 'a':
-      if (send_data)
-        Serial.println("stop data stream in GUI before");
-      else
-        print_state = 1;
-      break;
-
-    case 'b':
-      if (send_data)
-        Serial.println("stop data stream in GUI before");
-      else
-        print_state = 2;
-      break;
-
-    case 'c':
-      if (send_data)
-        Serial.println("stop data stream in GUI before");
-      else
-        print_state = 3;
-      break;
-
-
-    case 'm':
-      while (state);
-      ReadingRoutineEnable = 0;
-      print_menu();
-      ReadingRoutineEnable = 1;
-      break;
-
-    case 'd':
-      while (state);
-      ReadingRoutineEnable = 0;
-      print_eeprom_hex();
-      ReadingRoutineEnable = 1;
-      break;
-
-    case 'e':
-      while (state);
-      ReadingRoutineEnable = 0;
-      print_eeprom_header();
-      ReadingRoutineEnable = 1;
-      break;
-
-    case 'f':
-      while (state);
-      ReadingRoutineEnable = 0;
-      Serial.print("\n\n\n---VddCompGrad---\n");
-      for (int m = 0; m < (DevConst.RowPerBlock * 2); m++) {
-        for (int n = 0; n < DevConst.PixelPerRow; n++) {
-          Serial.print(vddcompgrad[m][n]);
-          Serial.print("\t");
-        }
-        Serial.print("\n");
-      }
-      Serial.print("\n\n\n");
-      ReadingRoutineEnable = 1;
-      break;
-
-    case 'g':
-      while (state);
-      ReadingRoutineEnable = 0;
-      Serial.print("\n\n\n---VddCompOff---\n");
-      for (int m = 0; m < (DevConst.RowPerBlock * 2); m++) {
-        for (int n = 0; n < DevConst.PixelPerRow; n++) {
-          Serial.print(vddcompoff[m][n]);
-          Serial.print("\t");
-        }
-        Serial.print("\n");
-      }
-      Serial.print("\n\n\n");
-      ReadingRoutineEnable = 1;
-      break;
-
-    case 'h':
-      while (state);
-      ReadingRoutineEnable = 0;
-      Serial.print("\n\n\n---ThGrad---\n");
-      for (int m = 0; m < DevConst.PixelPerColumn; m++) {
-        for (int n = 0; n < DevConst.PixelPerRow; n++) {
-          Serial.print(thgrad[m][n]);
-          Serial.print("\t");
-        }
-        Serial.print("\n");
-      }
-      Serial.print("\n\n\n");
-      ReadingRoutineEnable = 1;
-      break;
-
-
-
-    case 'i':
-      while (state);
-      ReadingRoutineEnable = 0;
-      // print ThOffset in serial monitor
-      Serial.print("\n\n\n---ThOffset---\n");
-      for (int m = 0; m < DevConst.PixelPerColumn; m++) {
-        for (int n = 0; n < DevConst.PixelPerRow; n++) {
-          Serial.print(thoffset[m][n]);
-          Serial.print("\t");
-        }
-        Serial.print("\n");
-      }
-      Serial.print("\n\n\n");
-      ReadingRoutineEnable = 1;
-      break;
-
-    case 'j':
-      while (state);
-      ReadingRoutineEnable = 0;
-      // print PixC in serial monitor
-      Serial.print("\n\n\n---PixC---\n");
-      pixc2 = pixc2_0; // set pointer to start address of the allocated heap
-      for (int m = 0; m < DevConst.PixelPerColumn; m++) {
-        for (int n = 0; n < DevConst.PixelPerRow; n++) {
-          Serial.print(*(pixc2 + m * DevConst.PixelPerRow + n));
-          Serial.print("\t");
-        }
-        Serial.print("\n");
-      }
-      Serial.print("\n\n\n");
-      ReadingRoutineEnable = 1;
-      break;
-
-    case 'k':
-      ReadingRoutineEnable = 0;
-      TimerLib.clearTimer();
-      Serial.println("\n\n\n---Increase emissivity---");
-      Serial.print("old emissivity: \t");
-      Serial.println(epsilon);
-      Serial.print("new emissivity: \t");
-      if (epsilon < 100) {
-        epsilon++;
-        Wire.setClock(CLOCK_EEPROM); // I2C clock frequency 400kHz (for eeprom communication)
-        write_EEPROM_byte(E_EPSILON, epsilon);
-        Wire.setClock(CLOCK_SENSOR);
-
-        // calculate pixcij with new epsilon
-        pixc2 = pixc2_0; // set pointer to start address of the allocated heap
-        double d = (double)epsilon / (double)lastepsilon;
-        for (int m = 0; m < DevConst.PixelPerColumn; m++) {
-          for (int n = 0; n < DevConst.PixelPerRow; n++) {
-            *(pixc2 + m * DevConst.PixelPerRow + n) = (unsigned long)((double) * (pixc2 + m * DevConst.PixelPerRow + n) * (double)d);
-          }
-        }
-        lastepsilon = epsilon;
-        Serial.print(epsilon);
-        Serial.println(" (new emissivity is stored in the EEPROM now)");
-      }
-      else {
-        Serial.print(epsilon);
-        Serial.println(" (you cannot set the emissivity higher than 100%)");
-      }
-      delay(1000);
-      TimerLib.setInterval_us(ISR, timert);
-      ReadingRoutineEnable = 1;
-      break;
-
-    case 'l':
-      ReadingRoutineEnable = 0;
-      TimerLib.clearTimer();
-      Serial.print("\n\n\n---Decrease emissivity---");
-      Serial.print("\nold emissivity: \t");
-      Serial.print(epsilon);
-      Serial.print("\nnew emissivity: \t");
-      if (epsilon > 0) {
-        epsilon--;
-        Wire.setClock(CLOCK_EEPROM); // I2C clock frequency 400kHz (for eeprom communication)
-        write_EEPROM_byte(E_EPSILON, epsilon);
-        Wire.setClock(CLOCK_SENSOR);
-        // calculate pixcij with new epsilon
-        pixc2 = pixc2_0; // set pointer to start address of the allocated heap
-        double d = (double)epsilon / (double)lastepsilon;
-        for (int m = 0; m < DevConst.PixelPerColumn; m++) {
-          for (int n = 0; n < DevConst.PixelPerRow; n++) {
-            *(pixc2 + m * DevConst.PixelPerRow + n) = (unsigned long)((double) * (pixc2 + m * DevConst.PixelPerRow + n) * (double)d);
-          }
-        }
-        lastepsilon = epsilon;
-        Serial.print(epsilon);
-        Serial.print(" (new emissivity is stored in the EEPROM now)");
-      }
-      else {
-        Serial.print(epsilon);
-        Serial.print(" (you cannot set the emissivity lower as 0%)");
-      }
-      delay(1000);
-      TimerLib.setInterval_us(ISR, timert);
-      ReadingRoutineEnable = 1;
-      break;
-
-
-  }
-
-
-}
-
-
-/********************************************************************
-   Function:        print_calc_steps()
-   Description:     print every needed step for temperature calculation + pixel masking
- *******************************************************************/
-void print_calc_steps2() {
-  int64_t vij_pixc_and_pcscaleval;
-  int64_t pixcij;
-  int64_t vdd_calc_steps;
-  uint16_t table_row, table_col;
-  int32_t vx, vy, ydist, dta;
-  signed long pixel;
-  pixc2 = pixc2_0;
-
-  Serial.println("\n\ncalculate the average of VDD and PTAT buffer");
-
-  Serial.print("PTATbuf[");
-  Serial.print(PTAT_BUFFER_SIZE);
-  Serial.print("] = { ");
-  for (int i = 0; i < PTAT_BUFFER_SIZE; i++) {
-    Serial.print(ptat_buffer[i]);
-    if (i < (PTAT_BUFFER_SIZE - 1))
-      Serial.print(" , ");
-    else
-      Serial.print(" }");
-  }
-  Serial.print("\nPTAT_average = ");
-  Serial.print(ptat_av_uint16);
-
-  Serial.print("\nVDDbuf[");
-  Serial.print(VDD_BUFFER_SIZE);
-  Serial.print("] = { ");
-  for (int i = 0; i < VDD_BUFFER_SIZE; i++) {
-    Serial.print(vdd_buffer[i]);
-    if (i < (VDD_BUFFER_SIZE - 1))
-      Serial.print(" , ");
-    else
-      Serial.print(" }");
-  }
-  Serial.print("\nVDD_average = ");
-  Serial.print(vdd_av_uint16);
-
-  Serial.println("\n\ncalculate ambient temperatur (Ta)");
-  Serial.print("Ta = ");
-  Serial.print(ptat_av_uint16);
-  Serial.print(" * ");
-  Serial.print(ptatgr_float, 5);
-  Serial.print(" + ");
-  Serial.print(ptatoff_float, 5);
-  Serial.print(" = ");
-  Serial.print(Ta);
-  Serial.print(" (Value is given in dK)");
-
-
-  /******************************************************************************************************************
-    step 0: find column of lookup table
-  ******************************************************************************************************************/
-  for (int i = 0; i < NROFTAELEMENTS; i++) {
-    if (Ta > XTATemps[i]) {
-      table_col = i;
-    }
-  }
-  dta = Ta - XTATemps[table_col];
-  ydist = (int32_t)ADEQUIDISTANCE;
-
-  Serial.println("\n\nprint all calculation steps for each pixel");
-  Serial.println("table columns:");
-  Serial.println("No\tpixel number");
-  Serial.println("i\trepresents the row of the pixel");
-  Serial.println("j\trepresents the column of the pixel");
-  Serial.println("Vij\tis row pixel voltages (digital); readout from the RAM");
-  Serial.println("I\tis the thermal offset compensated voltage");
-  Serial.println("II\tis the thermal and electrical offset compensated voltage");
-  Serial.println("III\tis the Vdd compensated voltage");
-  Serial.println("IV\tis the sensivity compensated IR voltage");
-  Serial.println("T[dK]\tis final pixel temperature in dK (deci Kelvin)");
-  Serial.println("T[°C]\tis final pixel temperature in °C");
-
-  Serial.println("\n\nNo\ti\tj\tVij\tI\tII\tIII\tIV\tT[dK]\tT[°C]");
-  Serial.println("-----------------------------------------------------------------------------");
-
-
-  for (int m = 0; m < DevConst.PixelPerColumn; m++) {
-    for (int n = 0; n < DevConst.PixelPerRow; n++) {
-
-      Serial.print(m * DevConst.PixelPerRow + n);
-      Serial.print("\t");
-      Serial.print(m);
-      Serial.print("\t");
-      Serial.print(n);
-      /******************************************************************************************************************
-         step 1: use a variable with bigger data format for the compensation steps
-       ******************************************************************************************************************/
-      pixel = (signed long) data_pixel[m][n];
-      Serial.print("\t"); Serial.print(pixel);
-      /******************************************************************************************************************
-         step 2: compensate thermal drifts (see datasheet, chapter: Thermal Offset)
-       ******************************************************************************************************************/
-      pixel -= (int32_t)(((int32_t)thgrad[m][n] * (int32_t)ptat_av_uint16) / (int32_t)gradscale_div);
-      pixel -= (int32_t)thoffset[m][n];
-      Serial.print("\t"); Serial.print(pixel);
-      /******************************************************************************************************************
-         step 3: compensate electrical offset (see datasheet, chapter: Electrical Offset)
-       ******************************************************************************************************************/
-      if (m < DevConst.PixelPerColumn / 2) { // top half
-        pixel -= eloffset[m % DevConst.RowPerBlock][n];
-      }
-      else { // bottom half
-        pixel -= eloffset[m % DevConst.RowPerBlock + DevConst.RowPerBlock][n];
-      }
-      Serial.print("\t"); Serial.print(pixel);
-      /******************************************************************************************************************
-         step 4: compensate vdd (see datasheet, chapter: Vdd Compensation)
-       ******************************************************************************************************************/
-      // first select VddCompGrad and VddCompOff for pixel m,n:
-      if (m < DevConst.PixelPerColumn / 2) {      // top half
-        vddcompgrad_n = vddcompgrad[m % DevConst.RowPerBlock][n];
-        vddcompoff_n = vddcompoff[m % DevConst.RowPerBlock][n];
-      }
-      else {       // bottom half
-        vddcompgrad_n = vddcompgrad[m % DevConst.RowPerBlock + DevConst.RowPerBlock][n];
-        vddcompoff_n = vddcompoff[m % DevConst.RowPerBlock + DevConst.RowPerBlock][n];
-      }
-      // now do the vdd calculation
-      vdd_calc_steps = vddcompgrad_n * ptat_av_uint16;
-      vdd_calc_steps = vdd_calc_steps / vddscgrad_div;
-      vdd_calc_steps = vdd_calc_steps + vddcompoff_n;
-      vdd_calc_steps = vdd_calc_steps * ( vdd_av_uint16 - vddth1 - ((vddth2 - vddth1) / (ptatth2 - ptatth1)) * (ptat_av_uint16  - ptatth1));
-      vdd_calc_steps = vdd_calc_steps / vddscoff_div;
-      pixel -= vdd_calc_steps;
-      Serial.print("\t"); Serial.print(pixel);
-      /******************************************************************************************************************
-         step 5: multiply sensitivity coeff for each pixel (see datasheet, chapter: Object Temperature)
-       ******************************************************************************************************************/
-      vij_pixc_and_pcscaleval = pixel * (int64_t)PCSCALEVAL;
-      pixel =  (int32_t)(vij_pixc_and_pcscaleval / *pixc2);
-      pixc2++;
-      Serial.print("\t"); Serial.print(pixel);
-      /******************************************************************************************************************
-         step 6: find correct temp for this sensor in lookup table and do a bilinear interpolation (see datasheet, chapter:  Look-up table)
-       ******************************************************************************************************************/
-      table_row = pixel + TABLEOFFSET;
-      table_row = table_row >> ADEXPBITS;
-      // bilinear interpolation
-      vx = ((((int32_t)TempTable[table_row][table_col + 1] - (int32_t)TempTable[table_row][table_col]) * (int32_t)dta) / (int32_t)TAEQUIDISTANCE) + (int32_t)TempTable[table_row][table_col];
-      vy = ((((int32_t)TempTable[table_row + 1][table_col + 1] - (int32_t)TempTable[table_row + 1][table_col]) * (int32_t)dta) / (int32_t)TAEQUIDISTANCE) + (int32_t)TempTable[table_row + 1][table_col];
-      pixel = (uint32_t)((vy - vx) * ((int32_t)(pixel + TABLEOFFSET) - (int32_t)YADValues[table_row]) / ydist + (int32_t)vx);
-
-      /******************************************************************************************************************
-         step 7: add GlobalOffset (stored as signed char)
-       ******************************************************************************************************************/
-      pixel += globaloff;
-      Serial.print("\t"); Serial.print(pixel);
-      Serial.print("\t"); Serial.print((float)((pixel - 2732) / 10.0));
-      Serial.print("\n");
-      /******************************************************************************************************************
-        step 8: overwrite the uncompensate pixel with the new calculated compensated value
-      ******************************************************************************************************************/
-      data_pixel[m][n] = (unsigned short)pixel;
-
-    }
-  }
-
-  /******************************************************************************************************************
-    step 8: overwrite the uncompensate pixel with the new calculated compensated value
-  ******************************************************************************************************************/
-  pixel_masking();
-}
-
-
-void sensor_init(){
-  pixc2_0 = (unsigned long *)malloc(NUMBER_OF_PIXEL * 4);
-  if (pixc2_0 == NULL)
-  {
-    Serial.println("heap_caps_malloc failed");
-  }
-  else
-  {
-    Serial.println("heap_caps_malloc succeeded");
-    pixc2 = pixc2_0; // set pointer to start address of the allocated heap
-  }
-  #ifndef USE_SDK
-  Wire.setClock(1000000);
-//*******************************************************************
-// searching for sensor; if connected: read the whole EEPROM
-//*******************************************************************
-  diag_boot_stage = 3;
-  diag_boot_probe_tries = 0;
-  uint8_t error = 1;
-  while (error != 0) {
-    Wire.setSDA(MLX_SDA);
-    Wire.setSCL(MLX_SCL);
-    Serial.printf("Triying to connect to HTPAd at address: %d\n", SENSOR_ADDRESS);
-    delay(diag_boot_probe_tries == 0 ? 50 : 200); // 原为固定 2000ms；首次 50ms，失败重试 200ms（会自动重试）
-    Wire.begin();
-    Wire.beginTransmission(SENSOR_ADDRESS);
-    error = Wire.endTransmission();
-    diag_boot_probe_tries++;
-    Serial.printf("HTPAd is not ready, retrying..., error code: %d\n", error);
-    }
-    diag_boot_ms_probe = millis() - diag_boot_t0;
-    diag_boot_stage = 4;
-    prob_status = PROB_INITIALIZING;
-    Wire.setClock(CLOCK_EEPROM); // I2C clock frequency 400kHz (for eeprom communication)
-    read_eeprom();
-    // 先记录真实探头 ID/表号，再更新阶段，避免核心1读到旧值误报 FAIL
-    diag_sensor_id = (uint32_t)id;
-    diag_sensor_tbl = tablenumber;
-    diag_sensor_ok = (id != 0UL && id != 0xFFFFFFFFUL && tablenumber != 0 && tablenumber != 0xFFFF);
-    diag_boot_ms_eeprom = millis() - diag_boot_t0;
-    diag_boot_stage = 5;
-    // I2C clock frequency (for sensor communication)
-    Wire.setClock(CLOCK_SENSOR);
-    #else
-    ... TODO
-    #endif
-    //*******************************************************************
-    // wake up and start the sensor
-    //*******************************************************************
-    // to wake up sensor set configuration register to 0x01
-    // |    RFU    |   Block   | Start | VDD_MEAS | BLIND | WAKEUP |
-    // |  0  |  0  |  0  |  0  |   0   |    0     |   0   |    1   |
-    write_sensor_byte(SENSOR_ADDRESS, CONFIGURATION_REGISTER, 0x01);
-    // write the calibration settings into the trim registers
-    write_calibration_settings_to_sensor();
-    // to start sensor set configuration register to 0x09
-    // |    RFU    |   Block   | Start | VDD_MEAS | BLIND | WAKEUP |
-    // |  0  |  0  |  0  |  0  |   1   |    0     |   0   |    1   |
-    write_sensor_byte(SENSOR_ADDRESS, CONFIGURATION_REGISTER, 0x09);
-    Serial.println("HTPAd is ready");
-    prob_status = PROB_PREPARING;
-    //*******************************************************************
-    // do bigger calculation here before you jump into the loop() function
-    //*******************************************************************
-    gradscale_div = pow(2, gradscale);
-    vddscgrad_div = pow(2, vddscgrad);
-    vddscoff_div = pow(2, vddscoff);
-    calcPixC(); // calculate the pixel constants
-    //*******************************************************************
-    // timer initialization
-    //*******************************************************************
-    timert = calc_timert(clk_calib, mbit_calib);
-    TimerLib.setInterval_us(ISR, timert);
-    Serial.printf("calc_timert: %d\n", timert);
-    diag_boot_ms_config = millis() - diag_boot_t0;
-    diag_boot_stage = 6;
-}
-
+// ---------------------------------------------------------------------------
+// 启动辅助
+// ---------------------------------------------------------------------------
 void sensor_power_on(){
   pinMode(MLX_VDD, OUTPUT);
   digitalWrite(MLX_VDD, LOW);
   prob_status = PROB_CONNECTING;
 }
 
+void sensor_bus_begin(){
+  Wire.setSDA(MLX_SDA);
+  Wire.setSCL(MLX_SCL);
+  Wire.setClock(CLOCK_EEPROM);   // 启动探测与 EEPROM 读取使用 400kHz（1MHz 下半周期为 0us）
+  Wire.begin();
+  Wire.setTimeout(25, true);     // 传感器 Wire 超时 25ms，超时后自动重新初始化总线
+}
 
-// 更新传感器画面
-void sensor_loop(){
-  // unsigned long t0 = millis();
-  // TimerLib.timerLoop();
-  
-  NewDataAvailable = true;
-  if (NewDataAvailable) {
-    readblockinterrupt();
-    NewDataAvailable = 0;
-    delay(1);
-    // Serial.printf("read_block cost :%d\n", millis() - t0);
-  }
+bool sensor_probe_once(){
+  Wire.beginTransmission(SENSOR_ADDRESS);
+  return (Wire.endTransmission() == 0);
+}
 
-  if (state) { // state is 1 when all raw sensor voltages are read for this picture
-    while (pix_cp_lock == true) {delay(2);}
-    prob_lock = true;
-    sort_data();
-    state = 0;
-    calculate_pixel_temp();
-    prob_lock = false;
-    // Serial.printf("max, min, avg: %d, %d, %d\n", T_max, T_min, T_avg);
+// 校准读取完成后调用：切到 1MHz 采集时钟并计算定点缩放/转换时间
+void sensor_prepare_after_eeprom(){
+  gradscale_div = (uint32_t)1UL << (gradscale & 31);
+  vddscgrad_div = (uint32_t)1UL << (vddscgrad & 31);
+  vddscoff_div  = (uint32_t)1UL << (vddscoff & 31);
+  Wire.setClock(CLOCK_SENSOR);   // 1MHz 传感器正常采集
+  diag_mbit = mbit_calib;
+  diag_clk  = clk_calib;
+}
+
+// 转换时间（64 位中间变量）：与 calc_timert 同源，单位为微秒
+uint32_t sensor_conv_us(){
+  uint32_t clk = 1000000UL + (uint32_t)((uint64_t)12000000ULL * (uint64_t)(clk_calib & 63) / 63ULL);
+  if (clk == 0) clk = 1000000UL;
+  uint32_t m = (uint32_t)(mbit_calib & 15);
+  uint64_t factor = ((uint64_t)1ULL << m) + 4ULL;
+  uint64_t us64 = (uint64_t)32000000ULL * factor / (uint64_t)clk;
+  if (us64 < 100ULL) us64 = 100ULL;
+  if (us64 > 2000000ULL) us64 = 2000000ULL;
+  return (uint32_t)us64;
+}
+
+// 兼容旧接口（已不使用 Timer 中断）
+uint16_t calc_timert(uint8_t clk, uint8_t mbit){
+  (void)clk; (void)mbit;
+  uint32_t us = sensor_conv_us();
+  return (uint16_t)(us > 65000UL ? 65000UL : us);
+}
+
+// ---------------------------------------------------------------------------
+// 电偏置 BLIND 数据 -> eloffset（slots 4/5，独立于正常图像块缓存）
+// ---------------------------------------------------------------------------
+void apply_blind_offsets(){
+  for (int m = 0; m < DevConst.RowPerBlock; m++) {
+    for (int n = 0; n < DevConst.PixelPerRow; n++) {
+      uint16_t pos = (uint16_t)(2 * n + DevConst.DataPos + m * 2 * DevConst.PixelPerRow);
+      eloffset[m][n] = drv_be16(&RAMoutput[DevConst.NumberOfBlocks][pos]);
+      eloffset[2 * DevConst.RowPerBlock - 1 - m][n] = drv_be16(&RAMoutput[DevConst.NumberOfBlocks + 1][pos]);
+    }
   }
 }
 
-#endif
+// ---------------------------------------------------------------------------
+// 原始数据整理：把 8 个 258 字节半区还原到 32x32 raw，并更新 PTAT/VDD 均值
+//   top:    block i -> rows m + i*4
+//   bottom: block i (slots 9-i) -> rows 31 - m - i*4
+// ---------------------------------------------------------------------------
+void sort_data_channel(bool is_vdd){
+  for (int m = 0; m < DevConst.RowPerBlock; m++) {
+    for (int n = 0; n < DevConst.PixelPerRow; n++) {
+      uint16_t pos = (uint16_t)(2 * n + DevConst.DataPos + m * 2 * DevConst.PixelPerRow);
+      for (int i = 0; i < DevConst.NumberOfBlocks; i++) {
+        data_pixel[m + i * DevConst.RowPerBlock][n] =
+          (unsigned short)(((unsigned short)RAMoutput[i][pos] << 8) | RAMoutput[i][pos + 1]);
+        int bs = 2 * DevConst.NumberOfBlocks + 2 - i - 1; // 9 - i
+        data_pixel[DevConst.PixelPerColumn - 1 - m - i * DevConst.RowPerBlock][n] =
+          (unsigned short)(((unsigned short)RAMoutput[bs][pos] << 8) | RAMoutput[bs][pos + 1]);
+      }
+    }
+  }
+
+  // 8 个半区的 PTAT 或 VDD 特殊字求平均
+  uint32_t sum = 0;
+  int off = is_vdd ? DevConst.VDDPos : DevConst.PTATPos;
+  for (int i = 0; i < DevConst.NumberOfBlocks; i++) {
+    sum += drv_be16(&RAMoutput[i][off]);
+    sum += drv_be16(&RAMoutput[2 * DevConst.NumberOfBlocks - i + 1][off]);
+  }
+  uint16_t avg = (uint16_t)(sum / (uint32_t)(2 * DevConst.NumberOfBlocks));
+
+  if (!is_vdd) {
+    ptat_buffer[ptat_i++] = avg;
+    if (ptat_i == PTAT_BUFFER_SIZE) { use_ptat_buffer = 1; ptat_i = 0; }
+    if (use_ptat_buffer) {
+      uint32_t s = 0;
+      for (int i = 0; i < PTAT_BUFFER_SIZE; i++) s += ptat_buffer[i];
+      avg = (uint16_t)(s / PTAT_BUFFER_SIZE);
+    }
+    ptat_av_uint16 = avg;
+    diag_ptat = ptat_av_uint16;
+    Ta_calc_tmp = (float)ptat_av_uint16 * ptatgr_float + ptatoff_float;
+    if (Ta_calc_tmp < 0.0f) Ta_calc_tmp = 0.0f;
+    if (Ta_calc_tmp > 65535.0f) Ta_calc_tmp = 65535.0f;
+    Ta = (uint16_t)(Ta_calc_tmp + 0.5f);
+    diag_Ta = Ta;
+    have_ptat = true;
+  } else {
+    vdd_buffer[vdd_i++] = avg;
+    if (vdd_i == VDD_BUFFER_SIZE) { use_vdd_buffer = 1; vdd_i = 0; }
+    if (use_vdd_buffer) {
+      uint32_t s = 0;
+      for (int i = 0; i < VDD_BUFFER_SIZE; i++) s += vdd_buffer[i];
+      avg = (uint16_t)(s / VDD_BUFFER_SIZE);
+    }
+    vdd_av_uint16 = avg;
+    diag_vdd = vdd_av_uint16;
+    have_vdd = true;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 温度查找表纯函数（可在主机测试中独立验证边界与公式）
+// ---------------------------------------------------------------------------
+// 环境温度 -> 查找表列号与行内权重（100 制）；Ta 超出 XTATemps 首末节点时 ta_ok=false
+inline void temp_lut_column(uint16_t ta, int* out_col, int* out_dt, bool* out_ok){
+  bool ok = (ta >= XTATemps[0] && ta <= XTATemps[NROFTAELEMENTS - 1]);
+  int col = 0, dt = 0;
+  if (ta <= XTATemps[0]) {
+    col = 0; dt = 0;
+  } else if (ta >= XTATemps[NROFTAELEMENTS - 1]) {
+    col = NROFTAELEMENTS - 2; dt = TAEQUIDISTANCE;   // 最后节点用倒数第二区间、权重 100
+  } else {
+    for (int i = 0; i < NROFTAELEMENTS - 1; i++) {
+      if (ta >= XTATemps[i] && ta < XTATemps[i + 1]) { col = i; break; }
+    }
+    dt = (int)ta - (int)XTATemps[col];
+    if (dt < 0) dt = 0;
+    if (dt > TAEQUIDISTANCE) dt = TAEQUIDISTANCE;
+  }
+  *out_col = col; *out_dt = dt; *out_ok = ok;
+}
+
+// ADC(Q4, 含 TABLEOFFSET*16) -> Q8 温度。超范围/无效零节点时 *invalid=true，仍返回钳制值
+inline int32_t temp_lut_eval(int64_t ad16, int col, int dt, bool* out_invalid){
+  const int64_t adMax = (int64_t)(NROFADELEMENTS - 1) * (int64_t)ADEQUIDISTANCE * 16;
+  bool invalid = false;
+  if (ad16 < 0 || ad16 > adMax) invalid = true;
+  int64_t adc = ad16;
+  if (adc < 0) adc = 0;
+  if (adc > adMax) adc = adMax;
+  // ad16 为 Q4 坐标：每个 LUT 行 = ADEQUIDISTANCE*16 = 64*16 = 1024 (>>10)
+  int row = (int)(adc >> 10);
+  if (row > NROFADELEMENTS - 2) row = NROFADELEMENTS - 2; // 最大 1593
+  int f = (int)(adc - ((int64_t)row << 10));              // 行内分数 0..1024
+  int32_t t00 = (int32_t)TempTable[row][col];
+  int32_t t01 = (int32_t)TempTable[row][col + 1];
+  int32_t t10 = (int32_t)TempTable[row + 1][col];
+  int32_t t11 = (int32_t)TempTable[row + 1][col + 1];
+  if (t00 == 0 || t01 == 0 || t10 == 0 || t11 == 0) invalid = true; // LUT 边缘无效零节点
+  int64_t top = (int64_t)t00 * (100 - dt) + (int64_t)t01 * dt;
+  int64_t bot = (int64_t)t10 * (100 - dt) + (int64_t)t11 * dt;
+  int64_t q8 = (top * (1024 - f) + bot * f + 200) / 400 + (int64_t)globaloff * 256;
+  if (q8 < 0) q8 = 0;
+  if (q8 > 0x3FFFFFFF) q8 = 0x3FFFFFFF;
+  if (out_invalid) *out_invalid = invalid;
+  return (int32_t)q8;
+}
+
+// VDD 参考：先乘后除，避免斜率 <1 时整除截断为 0
+inline int32_t vdd_ref_calc(uint16_t ptat_av, uint16_t vddth1_, uint16_t vddth2_, uint16_t ptatth1_, uint16_t ptatth2_){
+  int64_t ptat_delta = (int64_t)(int32_t)ptatth2_ - (int64_t)(int32_t)ptatth1_;
+  if (ptat_delta == 0) return 0;
+  return (int32_t)(((int64_t)((int32_t)vddth2_ - (int32_t)vddth1_) *
+                    ((int32_t)ptat_av - (int32_t)ptatth1_)) / ptat_delta);
+}
+
+// ---------------------------------------------------------------------------
+// 温度计算（真实测温链核心）
+// ---------------------------------------------------------------------------
+void calculate_pixel_temp_into_frame(ThermalFrame* fr){
+  memset(fr->clippedCols, 0, sizeof(fr->clippedCols));
+  fr->clipped = 0;
+  fr->roiClipped = 0;
+
+  // ---- 环境温度列坐标（限制在 XTATemps 首末节点间） ----
+  bool ta_ok = false;
+  int col = 0, dt = 0;
+  temp_lut_column(Ta, &col, &dt, &ta_ok);
+
+  // ---- 标定可信标志 ----
+  uint8_t reason = 0;
+  if (tablenumber != TABLENUMBER) reason |= 1;
+  if (!ta_ok) reason |= 2;
+  fr->calibrated = (reason == 0) ? 1 : 0;
+  fr->calReason = reason;
+  diag_cal_reason = reason;
+  diag_table_match = (tablenumber == TABLENUMBER);
+
+  // ---- VDD 参考与偏移（先乘后除，避免斜率<1时整除截断为 0） ----
+  int32_t vdd_ref = vdd_ref_calc(ptat_av_uint16, vddth1, vddth2, ptatth1, ptatth2);
+  int32_t dv = (int32_t)vdd_av_uint16 - (int32_t)vddth1 - vdd_ref;
+  // 8x32 预计算：VDD 梯度和电偏置只与 (row&3)+ (row>=16?4:0) 组合有关
+  int32_t vddCorr[ROW_PER_BLOCK * 2][PIXEL_PER_ROW];
+  for (int r = 0; r < ROW_PER_BLOCK * 2; r++) {
+    for (int n = 0; n < PIXEL_PER_ROW; n++) {
+      int64_t gradTerm = ((int64_t)(int32_t)vddcompgrad[r][n] * (int64_t)ptat_av_uint16) / (int64_t)vddscgrad_div
+                       + (int64_t)(int32_t)vddcompoff[r][n];
+      vddCorr[r][n] = (int32_t)((gradTerm * (int64_t)dv) / (int64_t)vddscoff_div);
+    }
+  }
+
+  for (int m = 0; m < PIXEL_PER_COLUMN; m++) {
+    int row8 = (m & 3) + (m >= 16 ? 4 : 0);
+    for (int n = 0; n < PIXEL_PER_ROW; n++) {
+      int64_t signal = (int64_t)data_pixel[m][n];
+      // 热漂移 + 热偏置
+      signal -= ((int64_t)(int32_t)thgrad[m][n] * (int64_t)ptat_av_uint16) / (int64_t)gradscale_div;
+      signal -= (int64_t)(int32_t)thoffset[m][n];
+      // 电偏置
+      signal -= (int64_t)eloffset[row8][n];
+      // VDD 补偿
+      signal -= (int64_t)vddCorr[row8][n];
+
+      // 灵敏度归一化 + 表偏移（Q4 坐标，64 位中间变量）
+      int64_t num = signal * (int64_t)16 * (int64_t)PCSCALEVAL;
+      int64_t ad16 = num / (int64_t)pixc_static[m * PIXEL_PER_ROW + n] + (int64_t)TABLEOFFSET * 16;
+
+      bool invalid = false;
+      int32_t q8 = temp_lut_eval(ad16, col, dt, &invalid);
+      fr->q8[m][n] = (int32_t)q8;
+      if (invalid) {
+        fr->clippedCols[m] |= (1u << n);
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Q8 坏点修复：在温度场上用原厂 8 邻域掩码平均，排除越界/其它坏点/不可信结果
+// ---------------------------------------------------------------------------
+void repair_dead_pixels(ThermalFrame* fr){
+  if (nrofdefpix == 0) return;
+  uint32_t deadMask[32];
+  memset(deadMask, 0, sizeof(deadMask));
+  for (int i = 0; i < nrofdefpix; i++) {
+    uint16_t a = deadpixadr[i];
+    deadMask[a >> 5] |= (1u << (a & 31));
+  }
+  for (int i = 0; i < nrofdefpix; i++) {
+    uint16_t a = deadpixadr[i];
+    int y = a / PIXEL_PER_ROW;
+    int x = a % PIXEL_PER_ROW;
+    bool topHalf = (a < (NUMBER_OF_PIXEL / 2));
+    uint8_t mask = deadpixmask[i];
+    int64_t sum = 0;
+    int cnt = 0;
+    for (int bit = 0; bit < 8; bit++) {
+      if (((mask >> bit) & 1) == 0) continue;
+      // 原厂位序：0:(-1,0) 1:(-1,+1) 2:(0,+1) 3:(+1,+1) 4:(+1,0) 5:(+1,-1) 6:(0,-1) 7:(-1,-1)
+      // 下半区垂直方向相反
+      int dy, dx;
+      switch (bit) {
+        case 0: dy = -1; dx =  0; break;
+        case 1: dy = -1; dx =  1; break;
+        case 2: dy =  0; dx =  1; break;
+        case 3: dy =  1; dx =  1; break;
+        case 4: dy =  1; dx =  0; break;
+        case 5: dy =  1; dx = -1; break;
+        case 6: dy =  0; dx = -1; break;
+        default: dy = -1; dx = -1; break;
+      }
+      if (!topHalf) dy = -dy;
+      int yy = y + dy, xx = x + dx;
+      if (yy < 0 || yy > 31 || xx < 0 || xx > 31) continue;
+      if ((deadMask[yy] >> xx) & 1u) continue;                 // 排除其它已知坏点
+      if (((fr->clippedCols[yy] >> xx) & 1u) != 0) continue;   // 排除不可信邻域
+      sum += fr->q8[yy][xx];
+      cnt++;
+    }
+    if (cnt > 0) {
+      int64_t avg = (sum >= 0) ? ((sum + cnt / 2) / cnt) : -(((-sum) + cnt / 2) / cnt);
+      fr->q8[y][x] = (int32_t)avg;
+      fr->clippedCols[y] &= ~(1u << x); // 由可信邻居修复，结果可信
+    } else {
+      fr->clippedCols[y] |= (1u << x);  // 无有效邻居：不伪造正常测量值
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 统计：ROI y=3..29, x=3..29 共 729 像元；一次循环同时得到 min/max/位置/sum
+// ---------------------------------------------------------------------------
+void compute_stats(ThermalFrame* fr){
+  int32_t mn = fr->q8[3][3];
+  int32_t mx = fr->q8[3][3];
+  int pr = 3, pc = 3;
+  int64_t sum = 0;
+  for (int y = 3; y <= 29; y++) {
+    for (int x = 3; x <= 29; x++) {
+      int32_t v = fr->q8[y][x];
+      if (v < mn) mn = v;
+      if (v > mx) { mx = v; pr = y; pc = x; }
+      sum += (int64_t)v;
+    }
+  }
+  fr->low  = mn;
+  fr->high = mx;
+  fr->mean = (int32_t)((sum + 364) / 729);
+  fr->peakRow = (uint8_t)pr;
+  fr->peakCol = (uint8_t)pc;
+
+  uint16_t cnt = 0;
+  bool roiClip = false;
+  for (int y = 0; y < 32; y++) {
+    uint32_t bits = fr->clippedCols[y];
+    cnt += (uint16_t)__builtin_popcount(bits);
+    if (y >= 3 && y <= 29) {
+      uint32_t roiBits = bits & 0x1FFFFFFEu; // bit 1..30 覆盖 x=3..29? 3..29 -> mask bits 3..29
+      roiBits = bits & (((1u << 30) - 1u) & ~((1u << 3) - 1u));
+      if (roiBits) roiClip = true;
+    }
+  }
+  fr->clipped = cnt;
+  fr->roiClipped = roiClip ? 1 : 0;
+}
+
+// ---------------------------------------------------------------------------
+// 错误处理与发布
+// ---------------------------------------------------------------------------
+bool publish_current_frame(){
+  uint32_t now = millis();
+  ThermalFrame* latest = nullptr;
+  frame_bus_publish(now, &latest);
+  if (!latest) return false;
+  diag_clipped = latest->clipped;
+  diag_frame_valid = frame_hta_valid(latest);
+  diag_status = statusreg;
+
+  static uint32_t last_pub_ms = 0;
+  static bool have_last = false;
+  diag_dt_ms = have_last ? (uint32_t)(now - last_pub_ms) : 0;
+  last_pub_ms = now;
+  have_last = true;
+
+  // FPS 统计窗口 >= 2000ms
+  static uint32_t win_start = 0;
+  static uint32_t win_cnt = 0;
+  if (win_start == 0) win_start = now;
+  win_cnt++;
+  uint32_t win = (uint32_t)(now - win_start);
+  if (win >= 2000) {
+    diag_fps_x10 = (uint32_t)((uint64_t)win_cnt * 10000ULL / (uint64_t)win);
+    win_start = now;
+    win_cnt = 0;
+  }
+  return true;
+}
+
+void acq_error(uint8_t code){
+  (void)code;
+  diag_read_err++;
+  acq_err_consec++;
+  // 清除未完成 PTAT/VDD 历史，重新进入 BLIND 采集
+  have_ptat = false; have_vdd = false;
+  ptat_i = 0; use_ptat_buffer = 0;
+  vdd_i = 0; use_vdd_buffer = 0;
+  blind_pending = true;
+  cur_block = 0;
+  img_vdd = false;
+  images_done = 0;
+  uint32_t backoff = (acq_err_consec >= 3) ? 100 : 5;
+  if (acq_err_consec >= 3) { acq_need_trim = true; acq_err_consec = 0; }
+  acq_retry_at = millis() + backoff;
+  acq_state = ACQ_RETRY;
+}
+
+// 传感器 Wire 超时检查：清标志并重新初始化总线
+bool sensor_check_timeout(){
+  if (!Wire.getTimeoutFlag()) return false;
+  Wire.clearTimeoutFlag();
+  Wire.end();
+  Wire.setSDA(MLX_SDA);
+  Wire.setSCL(MLX_SCL);
+  Wire.setClock(CLOCK_SENSOR);
+  Wire.begin();
+  Wire.setTimeout(25, true);
+  return true;
+}
+
+// 发起一次转换（写配置寄存器）并进入等待状态
+bool issue_conversion(bool blind, uint8_t block){
+  sensor_check_timeout();
+  cur_blind = blind;
+  cur_block = (uint8_t)(block & 3);
+  cur_vdd = blind ? false : img_vdd;
+  uint8_t cfg = blind ? 0x0B : (uint8_t)(0x09 | ((cur_block & 3) << 4) | (cur_vdd ? 0x04 : 0));
+  if (!write_sensor_byte(SENSOR_ADDRESS, CONFIGURATION_REGISTER, cfg)) {
+    acq_error(1);
+    return false;
+  }
+  acq_conv_us = sensor_conv_us();
+  uint64_t wait = (uint64_t)acq_conv_us * 3ULL / 4ULL;
+  if (wait > 10000ULL) wait = 10000ULL;
+  acq_wait_us = (uint32_t)wait;
+  uint64_t tmo = 150000ULL + 2ULL * (uint64_t)acq_conv_us;
+  acq_timeout_us = (tmo > 0x7FFFFFFFULL) ? 0x7FFFFFFFUL : (uint32_t)tmo;
+  acq_t_start = micros();
+  acq_t_poll = acq_t_start - 500u; // 等待阶段结束后立即进行第一次状态读取
+  acq_state = ACQ_WAIT;
+  return true;
+}
+
+// 必须在写入首个 TRIM 之后调用：重置状态并从首次真实 BLIND 转换开始
+void sensor_start_acquisition(){
+  acq_ready = true;
+  cur_blind = false; cur_vdd = false; cur_block = 0;
+  img_vdd = false;        // 首次正常图像 = PTAT
+  blind_pending = true;
+  have_ptat = false; have_vdd = false;
+  images_done = 0;
+  ptat_i = 0; use_ptat_buffer = 0;
+  vdd_i = 0; use_vdd_buffer = 0;
+  memset(eloffset, 0, sizeof(eloffset));
+  memset(ptat_buffer, 0, sizeof(ptat_buffer));
+  memset(vdd_buffer, 0, sizeof(vdd_buffer));
+  acq_err_consec = 0; acq_need_trim = false;
+  acq_state = ACQ_IDLE;
+  diag_Ta = 0; diag_ptat = 0; diag_vdd = 0;
+  issue_conversion(true, 0); // 首次真实 BLIND 转换
+}
+
+// ---------------------------------------------------------------------------
+// 非阻塞采集主循环：仅当成功发布一幅完整有效测量帧时返回 true
+// ---------------------------------------------------------------------------
+bool sensor_loop(){
+  if (!acq_ready) return false;
+
+  if (acq_state == ACQ_RETRY) {
+    if ((int32_t)(millis() - acq_retry_at) < 0) { delay(1); return false; }
+    if (acq_need_trim) {
+      acq_need_trim = false;
+      if (!write_calibration_settings_to_sensor()) {
+        diag_trim_err++;
+        acq_need_trim = true;
+        acq_retry_at = millis() + 100;
+        return false;
+      }
+    }
+    issue_conversion(true, 0);
+    return false;
+  }
+  if (acq_state == ACQ_IDLE) return false;
+
+  if (acq_state == ACQ_WAIT) {
+    uint32_t now = micros();
+    uint32_t el = (uint32_t)(now - acq_t_start);
+    if (el < acq_wait_us) {
+      uint32_t rem = acq_wait_us - el;
+      if (rem > 1500u) delay(1);
+      else delayMicroseconds(100);
+      return false;
+    }
+    acq_state = ACQ_POLL;
+    // 落入轮询阶段
+  }
+
+  if (acq_state == ACQ_POLL) {
+    uint32_t now = micros();
+    uint32_t since = (uint32_t)(now - acq_t_poll);
+    if (since < 500u) {
+      uint32_t rem = 500u - since;
+      if (rem > 1500u) delay(1);
+      else delayMicroseconds(100);
+      return false;
+    }
+    acq_t_poll = now;
+
+    uint8_t st = 0;
+    if (!read_sensor_register(STATUS_REGISTER, &st, 1)) {
+      if (sensor_check_timeout()) { /* 已恢复总线 */ }
+      acq_error(2);
+      return false;
+    }
+    statusreg = st;
+    diag_status = st;
+
+    if ((st & 0x01) == 0) { // EOC 未置位
+      if ((uint32_t)(now - acq_t_start) > acq_timeout_us) {
+        acq_error(3);
+        return false;
+      }
+      return false;
+    }
+
+    // EOC 已置位：校验状态位 bit1(BLIND) / bit2(VDD) / bit4-5(Block)
+    uint8_t expect = cur_blind ? 0x02 : (uint8_t)(((cur_block & 3) << 4) | (cur_vdd ? 0x04 : 0));
+    if ((st & 0x36) != expect) {
+      acq_error(4);
+      return false;
+    }
+
+    // 读取上下半区（每个半区 258 字节，严格检查长度）
+    uint8_t topSlot = cur_blind ? (uint8_t)DevConst.NumberOfBlocks : cur_block;
+    uint8_t botSlot = cur_blind ? (uint8_t)(DevConst.NumberOfBlocks + 1)
+                                : (uint8_t)(2 * DevConst.NumberOfBlocks + 1 - cur_block); // 9 - block
+    if (!read_sensor_register(TOP_HALF, RAMoutput[topSlot], BLOCK_LENGTH)) {
+      if (sensor_check_timeout()) {}
+      acq_error(5);
+      return false;
+    }
+    if (!read_sensor_register(BOTTOM_HALF, RAMoutput[botSlot], BLOCK_LENGTH)) {
+      if (sensor_check_timeout()) {}
+      acq_error(6);
+      return false;
+    }
+
+    // ---- BLIND 转换完成 ----
+    if (cur_blind) {
+      apply_blind_offsets();
+      blind_pending = false;
+      // 先启动下一幅图像 block0（正常图像，类型由 img_vdd 决定）
+      issue_conversion(false, 0);
+      return false;
+    }
+
+    // ---- 正常图像的 block 0..2：继续下一块 ----
+    if (cur_block < (uint8_t)(DevConst.NumberOfBlocks - 1)) {
+      issue_conversion(false, (uint8_t)(cur_block + 1));
+      return false;
+    }
+
+    // ---- block 3 读完：一幅完整图像（PTAT 或 VDD）结束 ----
+    bool finished_vdd = cur_vdd;
+    images_done++;
+    bool next_blind = ((images_done % READ_ELOFFSET_EVERYX) == 0);
+    img_vdd = !finished_vdd;   // 后续正常图像类型交替
+    // 关键并行优化：先启动下一次 ADC 转换，再对当前完整帧做整理/计算/发布
+    bool started;
+    if (next_blind) {
+      blind_pending = true;
+      started = issue_conversion(true, 0);
+    } else {
+      started = issue_conversion(false, 0);
+    }
+    if (!started) return false; // issue_conversion 内已 acq_error
+
+    // ---- 计算当前完整图像 ----
+    uint32_t t0 = micros();
+    sort_data_channel(finished_vdd);
+    bool published = false;
+    if (have_ptat && have_vdd) {
+      ThermalFrame* fr = frame_bus_writing();
+      calculate_pixel_temp_into_frame(fr);
+      repair_dead_pixels(fr);
+      compute_stats(fr);
+      fr->reserved = 0;
+      published = publish_current_frame();
+    }
+    diag_calc_us = (uint32_t)(micros() - t0);
+    return published;
+  }
+  return false;
+}
+
+#endif // HEIMANN_DRIVER_HPP

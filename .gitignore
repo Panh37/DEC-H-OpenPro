@@ -7,3 +7,7 @@ out*/
 *.a
 .DS_Store
 Thumbs.db
+*.exe
+tests/last_packet.bin
+tests/*.bmp
+tests/test_results.txt
